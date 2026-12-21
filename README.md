@@ -198,6 +198,14 @@ GHOST stores conversations and messages in SQLite (`backend/app/core/database.py
 - **Persistence & cancellation:** user messages are persisted and the SQLite connection is closed before model streaming begins (no transaction is held open during generation). Completed assistant responses are persisted and bump `updated_at`. On client disconnect, `AbortController` cancel, or provider error, generation stops, the provider stream is closed, no incomplete assistant message is persisted as completed, and the UI keeps already-received partial text visible with a `Generation stopped` badge.
 - **Markdown security:** messages render via `react-markdown` and `remark-gfm` with **no** `rehype-raw` and **no** `dangerouslySetInnerHTML`, safe external links (`rel="noopener noreferrer"`), scrollable tables, and fenced code blocks with language labels and a Copy Code button.
 
+## Desktop Settings & Secure Credentials (M4.3)
+
+Open **Settings** from the left sidebar to manage General preferences, AI Provider overview, Local Model (Ollama), Cloud Model (OpenAI), Connection & Diagnostics, and About GHOST without losing active conversations.
+
+- **Non-secret preferences (SQLite v2 `app_settings`):** default provider, Ollama base URL, Ollama model, and OpenAI model persist via `GET /api/settings`, `PATCH /api/settings`, and `POST /api/settings/reset`. Changes apply immediately to subsequent `/api/config`, `/api/chat`, and `/api/chat/stream` requests without interrupting an active generation.
+- **Cloud API keys (Windows Credential Manager):** keys submitted through `PUT /api/settings/cloud-credentials` are stored natively via Windows Credential Manager (`Advapi32.dll` generic credential `GHOST_AI/openai_api_key`) and removed via `DELETE /api/settings/cloud-credentials`. Plaintext API keys are **never** written to SQLite, `.env`, logs, or returned to the frontend (which only sees `cloud_configured` and `cloud_key_source`). If OS secure storage is unavailable, the backend fails closed (`503`).
+- **Connection testing:** `POST /api/settings/test-provider` checks Ollama availability/models via `/api/tags` or verifies OpenAI connectivity via `models.list()`, returning safe user-friendly diagnostics.
+
 ## Configure AI
 
 Copy `backend/.env.example` to `backend/.env` (created automatically by `scripts/install.ps1`) and adjust as needed:

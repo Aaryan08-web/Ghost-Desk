@@ -169,10 +169,10 @@ def test_migrate_from_pre_m3_schema_preserves_data_and_routes_read(
     raw.close()
 
     version = initialize_database(db_path)
-    assert version == 1
+    assert version == 2
 
     with connect(db_path) as db:
-        assert get_schema_version(db) == 1
+        assert get_schema_version(db) == 2
         assert get_journal_mode(db) == "wal"
         conversations = db.execute(
             "SELECT id, title FROM conversations ORDER BY updated_at DESC"
@@ -218,7 +218,7 @@ def test_migrate_from_pre_m3_schema_preserves_data_and_routes_read(
 
 def test_initialize_database_is_idempotent(tmp_path: Path) -> None:
     db_path = tmp_path / "idem.db"
-    assert initialize_database(db_path) == 1
+    assert initialize_database(db_path) == 2
     with connect(db_path) as db:
         db.execute("INSERT INTO conversations (id, title) VALUES ('c1', 'Keep me')")
         db.execute(
@@ -226,11 +226,11 @@ def test_initialize_database_is_idempotent(tmp_path: Path) -> None:
             "VALUES ('c1', 'user', 'Persisted')"
         )
 
-    assert initialize_database(db_path) == 1
-    assert initialize_database(db_path) == 1
+    assert initialize_database(db_path) == 2
+    assert initialize_database(db_path) == 2
 
     with connect(db_path) as db:
-        assert get_schema_version(db) == 1
+        assert get_schema_version(db) == 2
         assert db.execute("SELECT title FROM conversations WHERE id='c1'").fetchone()[0] == "Keep me"
         assert db.execute("SELECT content FROM messages WHERE conversation_id='c1'").fetchone()[0] == "Persisted"
 
@@ -244,13 +244,13 @@ def test_failed_migration_rolls_back_atomically(tmp_path: Path) -> None:
         raise RuntimeError("simulated migration failure")
 
     extended = MIGRATIONS + (
-        Migration(version=2, name="broken_migration", apply=broken_migration),
+        Migration(version=3, name="broken_migration", apply=broken_migration),
     )
     with pytest.raises(MigrationError, match="broken_migration"):
         run_migrations(db_path, migrations=extended)
 
     with connect(db_path) as db:
-        assert get_schema_version(db) == 1
+        assert get_schema_version(db) == 2
         exists = db.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='should_not_persist'"
         ).fetchone()

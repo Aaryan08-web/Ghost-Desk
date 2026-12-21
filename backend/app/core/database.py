@@ -108,11 +108,27 @@ def _apply_initial_schema_and_indexes(db: sqlite3.Connection) -> None:
     )
 
 
+def _apply_app_settings_table(db: sqlite3.Connection) -> None:
+    """Migration 2: add non-secret application preferences table."""
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )"""
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         version=1,
         name="initial_schema_and_indexes",
         apply=_apply_initial_schema_and_indexes,
+    ),
+    Migration(
+        version=2,
+        name="add_app_settings_table",
+        apply=_apply_app_settings_table,
     ),
 )
 

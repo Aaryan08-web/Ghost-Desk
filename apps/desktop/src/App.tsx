@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react'
 import { MarkdownMessage } from './MarkdownMessage'
+import { SettingsView, type SettingsSnapshot } from './SettingsView'
 import { parseSseStream } from './streaming'
 
 const API = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000/api'
@@ -78,6 +79,7 @@ function apiFetch(path: string, token: string, init?: RequestInit): Promise<Resp
 
 export default function App() {
   const [messages, setMessages] = useState<Message[]>([WELCOME_MESSAGE])
+  const [activeView, setActiveView] = useState<'assistant' | 'settings'>('assistant')
   const [text, setText] = useState('')
   const [provider, setProvider] = useState<'local' | 'cloud'>('local')
   const [conversationId, setConversationId] = useState<string>()
@@ -771,6 +773,15 @@ export default function App() {
     }
   }
 
+  function handleSettingsUpdated(snapshot: SettingsSnapshot) {
+    setModelInfo(
+      `Local: ${snapshot.ollama_model} · Cloud: ${snapshot.cloud_configured ? snapshot.openai_model : 'not configured'}`,
+    )
+    if (!busy) {
+      setProvider(snapshot.default_provider)
+    }
+  }
+
   const activeConversationTitle =
     conversations.find(c => c.id === conversationId)?.title || 'Conversation'
 
@@ -792,7 +803,14 @@ export default function App() {
     <aside className="sidebar">
       <div className="brand"><div className="brandmark"><AudioWaveform size={22}/></div><div><b>GHOST</b><small>INTELLIGENCE SYSTEM</small></div></div>
       <div className="navlabel">WORKSPACE</div>
-      <div className="nav active"><MessageSquare size={17}/> Assistant</div>
+      <button
+        type="button"
+        className={`nav navBtn${activeView === 'assistant' ? ' active' : ''}`}
+        onClick={() => setActiveView('assistant')}
+        aria-current={activeView === 'assistant' ? 'page' : undefined}
+      >
+        <MessageSquare size={17}/> Assistant
+      </button>
       <button
         type="button"
         className="newChatBtn"
@@ -947,7 +965,14 @@ export default function App() {
       <div className="nav"><Activity size={17}/> Automations <span>SOON</span></div>
       <div className="nav"><Cpu size={17}/> System monitor <span>SOON</span></div>
       <div className="nav"><Globe2 size={17}/> Intelligence <span>SOON</span></div>
-      <div className="nav"><Settings2 size={17}/> Settings</div>
+      <button
+        type="button"
+        className={`nav navBtn${activeView === 'settings' ? ' active' : ''}`}
+        onClick={() => setActiveView('settings')}
+        aria-current={activeView === 'settings' ? 'page' : undefined}
+      >
+        <Settings2 size={17}/> Settings
+      </button>
       <div className="sidefoot"><ShieldCheck size={16}/> Permission-aware desktop assistant</div>
     </aside>
     <section className="main">
@@ -955,6 +980,19 @@ export default function App() {
         <div><div className="eyebrow">PERSONAL INTELLIGENCE / CONSOLE</div><h1>Good day.</h1><p>Your assistant is ready when you are.</p></div>
         <div className={`status ${statusClass}`} role="status" aria-live="polite"><i/> {statusLabel}</div>
       </header>
+      {activeView === 'settings' ? (
+        <SettingsView
+          apiToken={getValidSession()?.api_token ?? null}
+          apiFetch={apiFetch}
+          backend={backend}
+          configState={configState}
+          modelInfo={modelInfo}
+          onSettingsUpdated={handleSettingsUpdated}
+          onRetryConnection={() => { void retryConnection() }}
+          onRetryConfiguration={retryConfiguration}
+        />
+      ) : (
+      <>
       <section className="hero">
         <div className="orb"><div className="orbcore"><AudioWaveform size={48}/></div></div>
         <div className="heroCopy"><div className="eyebrow">GHOST CORE · DESKTOP EDITION</div><h2>Intelligence, at your command.</h2><p>Cloud and local model connectivity, unified through one assistant interface.</p><div className="chips"><span><Sparkles size={13}/> Hybrid AI</span><span><ShieldCheck size={13}/> Local-first</span></div></div>
@@ -1033,6 +1071,8 @@ export default function App() {
           )}
         </form>
       </section>
+      </>
+      )}
       <footer><Mic size={14}/> Voice and wake-word services are being added in the next milestone <span>·</span> {modelInfo}</footer>
     </section>
   </main>

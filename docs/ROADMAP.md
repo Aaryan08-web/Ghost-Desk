@@ -9,7 +9,7 @@ This plan is the execution checklist for the repository README. Milestones are s
 | 1 | Repository & Engineering Foundation | Complete |
 | 2 | Reliable Desktop & Backend Runtime | Complete |
 | 3 | Secure API & Data Foundation | Complete |
-| 4 | Complete Desktop Chat Experience | In progress |
+| 4 | Complete Desktop Chat Experience | Complete |
 | 5 | Hybrid AI Runtime & Resource Manager | Planned |
 | 6 | Safety Core, Permissions & Audit | Planned |
 | 7 | File & Software Project Intelligence | Planned |
@@ -66,14 +66,15 @@ Completed on `main` (M3.1, M3.1.1, and M3.2).
 
 Verified with Python pytest (69 passed), Rust fmt/check/test (16 passed + ignored sidecar test), frontend build, packaged backend smoke tests, and non-destructive migration check on a temporary copy of `backend/data/ghost.db` (original DB unchanged).
 
-## In progress: M4 — Complete Desktop Chat Experience
+## Completed milestone: M4 — Complete Desktop Chat Experience
+
+Completed on `main` (M4.1, M4.2, and M4.3).
 
 - **M4.1 — Conversation Management & Persistent Chat History:** added `POST /api/conversations`, `PATCH /api/conversations/{conversation_id}`, and atomic `DELETE /api/conversations/{conversation_id}` (deleting messages then conversation inside one transaction, preserving foreign keys with no `ON DELETE CASCADE`), auto-title derivation on first `/api/chat` message without overwriting manual titles, and sidebar conversation history UI (New Chat, switch with stale-response cancellation, inline rename, inline delete confirmation, error handling).
-- **M4.2 — Streaming Chat, Cancellation & Markdown:** added `POST /api/chat/stream` SSE endpoint (`start`, `delta`, `done`, `error`), `OllamaProvider.stream` and `OpenAIProvider.stream` via `ModelRouter.stream`, disconnect/cancellation propagation without persisting incomplete assistant responses, Cancel generation button, incremental UTF-8 SSE parser (`apps/desktop/src/streaming.ts`), and safe `react-markdown` + `remark-gfm` rendering with fenced code Copy Code buttons (`apps/desktop/src/MarkdownMessage.tsx`).
-- **Remaining M4 stage:** M4.3 settings and final chat polish.
-- **Exit criteria:** Multiple conversations persist across restarts and chat controls work reliably.
+- **M4.2 — Streaming Chat, Cancellation & Markdown:** added `POST /api/chat/stream` SSE endpoint (`start`, `delta`, `done`, `error`), `OllamaProvider.stream` and `OpenAIProvider.stream` with deterministic stream & client cleanup, disconnect/cancellation propagation without persisting incomplete assistant responses, Cancel generation button, incremental chunk-safe SSE parser (`apps/desktop/src/streaming.ts`), and safe `react-markdown` + `remark-gfm` rendering with structural fenced-code detection and Copy Code buttons (`apps/desktop/src/MarkdownMessage.tsx`).
+- **M4.3 — Settings & Final Chat Polish:** added SQLite migration v2 (`app_settings` table for non-secret preferences), Windows Credential Manager storage (`backend/app/core/credentials.py`, `GHOST_AI/openai_api_key`), authenticated settings & provider-test endpoints (`GET/PATCH /api/settings`, `POST /api/settings/reset`, `PUT/DELETE /api/settings/cloud-credentials`, `POST /api/settings/test-provider`), live effective-settings routing, and a 6-section desktop Settings panel (`apps/desktop/src/SettingsView.tsx`).
 
-## Remaining milestones
+## Next work item: M5 — Hybrid AI Runtime & Resource Manager
 
 ### M4 — Complete Desktop Chat Experience
 - Conversation list, create/switch/rename/delete, streaming, cancel, markdown/code display, robust error states, and settings.
