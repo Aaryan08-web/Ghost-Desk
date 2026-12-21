@@ -69,19 +69,28 @@ cd Ghost-Desk
 
 ## Verification checks (M1)
 
-After setup, run these checks from the repository root to verify the baseline:
+After setup, run these checks from the repository root. Each block uses `Push-Location` / `Pop-Location` so every block works independently and sequentially without changing your working directory:
 
 **Backend tests** (uses an automatic temporary SQLite database via `backend/tests/conftest.py` so `backend/data/ghost.db` is never touched):
 
 ```powershell
-cd backend
-.\.venv\Scripts\python.exe -m pytest -q
+Push-Location backend
+try {
+    .\.venv\Scripts\python.exe -m pytest -q
+} finally {
+    Pop-Location
+}
 ```
 
 Direct `pytest` invocation is also supported via `backend/pyproject.toml`:
 
 ```powershell
-.\.venv\Scripts\pytest.exe -q
+Push-Location backend
+try {
+    .\.venv\Scripts\pytest.exe -q
+} finally {
+    Pop-Location
+}
 ```
 
 Expected result: exit code `0`, all collected tests pass. (A `StarletteDeprecationWarning` about `httpx`/`httpx2` is currently expected with the installed dependency versions.)
@@ -89,8 +98,12 @@ Expected result: exit code `0`, all collected tests pass. (A `StarletteDeprecati
 **Frontend typecheck and build:**
 
 ```powershell
-cd apps/desktop
-npm run build
+Push-Location apps/desktop
+try {
+    npm run build
+} finally {
+    Pop-Location
+}
 ```
 
 Expected result: exit code `0`, TypeScript check (`tsc -b`) passes with no errors, and Vite writes the bundle to `apps/desktop/dist/`.
@@ -98,11 +111,17 @@ Expected result: exit code `0`, TypeScript check (`tsc -b`) passes with no error
 **Rust / Tauri check:**
 
 ```powershell
-cd apps/desktop/src-tauri
-cargo check --offline
+Push-Location apps/desktop/src-tauri
+try {
+    cargo check --offline
+} finally {
+    Pop-Location
+}
 ```
 
-Expected result: exit code `0` with no errors or warnings (requires cached crates from prior setup/build; omit `--offline` if crates have not been downloaded yet).
+Expected result: exit code `0` with no errors or warnings when `apps/desktop/src-tauri/resources/ghost-backend.exe` is present (requires cached crates from prior setup/build; omit `--offline` if crates have not been downloaded yet).
+
+> **Known clean-checkout limitation (tracked for M2):** `apps/desktop/src-tauri/tauri.conf.json` currently declares `bundle.resources` pointing to `resources/ghost-backend.exe`, which is gitignored and produced only by `scripts/build-backend.ps1`. On a fresh clone without that file, `cargo check` exits `101` during `tauri-build` with `resource path 'resources\ghost-backend.exe' doesn't exist`. Do not commit `ghost-backend.exe`; separating dev and release packaging configuration is scheduled for M2.
 
 ## Configure AI
 
