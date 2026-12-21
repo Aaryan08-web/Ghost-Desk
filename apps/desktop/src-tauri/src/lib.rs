@@ -3,6 +3,7 @@ use tauri::{Manager, RunEvent};
 
 struct BackendProcess(Mutex<Option<Child>>);
 
+#[cfg_attr(debug_assertions, allow(unused_variables))]
 fn start_backend(app: &tauri::App) -> Result<Child, String> {
     // Development uses the project venv. Production uses the PyInstaller sidecar.
     #[cfg(debug_assertions)]

@@ -50,7 +50,7 @@ Not yet implemented or verified:
 
 Prerequisites:
 
-- Python 3.11+ (current `scripts/install.ps1` creates `backend/.venv` using `py -3.13`)
+- Python 3.11–3.13 (`scripts/install.ps1` detects the newest compatible version via the `py` launcher or `python` on `PATH` and creates `backend/.venv`)
 - Node.js LTS
 - Rust toolchain (`rustup`)
 - Microsoft C++ Build Tools / Windows SDK required by Tauri
@@ -66,6 +66,69 @@ cd Ghost-Desk
 ```
 
 `.\scripts\run.ps1` runs `npm run desktop:dev` inside `apps/desktop`. In development, the Tauri shell starts the Python API on `127.0.0.1:8000` using `backend/.venv` (with a `py` launcher fallback).
+
+## Verification checks (M1)
+
+After setup, run these checks from the repository root. Each block uses `Push-Location` / `Pop-Location` so every block works independently and sequentially without changing your working directory:
+
+**Backend tests** (uses an automatic temporary SQLite database via `backend/tests/conftest.py` so `backend/data/ghost.db` is never touched):
+
+```powershell
+Push-Location backend
+try {
+    .\.venv\Scripts\python.exe -m pytest -q
+} finally {
+    Pop-Location
+}
+```
+
+Direct `pytest` invocation is also supported via `backend/pyproject.toml`:
+
+```powershell
+Push-Location backend
+try {
+    .\.venv\Scripts\pytest.exe -q
+} finally {
+    Pop-Location
+}
+```
+
+Expected result: exit code `0`, all collected tests pass. (A `StarletteDeprecationWarning` about `httpx`/`httpx2` is currently expected with the installed dependency versions.)
+
+**Frontend typecheck and build:**
+
+```powershell
+Push-Location apps/desktop
+try {
+    npm run build
+} finally {
+    Pop-Location
+}
+```
+
+Expected result: exit code `0`, TypeScript check (`tsc -b`) passes with no errors, and Vite writes the bundle to `apps/desktop/dist/`.
+
+**Rust / Tauri check:**
+
+```powershell
+Push-Location apps/desktop/src-tauri
+try {
+    cargo check --offline
+} finally {
+    Pop-Location
+}
+```
+
+Expected result: exit code `0` with no errors or warnings (requires cached crates from prior setup/build; omit `--offline` if crates have not been downloaded yet). Development builds and `cargo check` use `apps/desktop/src-tauri/tauri.conf.json` and do **not** require `ghost-backend.exe`.
+
+## Release packaging configuration (not yet verified on a clean machine)
+
+Release-only bundling resources (`resources/ghost-backend.exe`) live in `apps/desktop/src-tauri/tauri.release.conf.json` rather than the base `tauri.conf.json`.
+
+- **Development (`.\scripts\run.ps1` / `cargo check`):** uses `apps/desktop/src-tauri/tauri.conf.json` only and launches the backend from `backend/.venv`. No PyInstaller executable is required.
+- **Release build (`.\scripts\build.ps1`):** runs `.\scripts\build-backend.ps1` to generate `apps/desktop/src-tauri/resources/ghost-backend.exe`, then runs `npx tauri build --config src-tauri/tauri.release.conf.json` to merge the release-only `bundle.resources` mapping.
+
+`ghost-backend.exe` is gitignored and must never be committed. Full release packaging and clean-machine installer testing remain scheduled for later milestones.
 
 ## Configure AI
 

@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/ghost-backend.exe": "ghost-backend.exe"
+    }
+  }
+}

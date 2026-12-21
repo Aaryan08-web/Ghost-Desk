@@ -32,9 +32,6 @@
       "msi"
     ],
     "shortDescription": "Private, permission-aware desktop AI assistant",
-    "category": "Productivity",
-    "resources": {
-      "resources/ghost-backend.exe": "ghost-backend.exe"
-    }
+    "category": "Productivity"
   }
 }

@@ -31,6 +31,7 @@ logs/
 node_modules/
 dist/
 .vite/
+*.tsbuildinfo
 
 # Rust / Tauri
 target/
