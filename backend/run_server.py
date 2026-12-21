@@ -128,14 +128,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.log_dir:
         os.environ["LOG_DIR"] = str(args.log_dir)
 
-    from app.core.config import get_settings, resolve_runtime_paths
+    from app.core.config import get_settings
     from app.core.logging import configure_logging, get_logger
 
     get_settings.cache_clear()
-    paths = resolve_runtime_paths()
     settings = get_settings()
     configure_logging(
-        paths.log_dir,
+        settings.log_dir,
         settings.log_level,
         stream_stderr=bool(sys.stderr is not None and not getattr(sys.stderr, "closed", True)),
     )

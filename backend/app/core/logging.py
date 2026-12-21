@@ -2,6 +2,7 @@
 
 import logging
 from logging.handlers import RotatingFileHandler
+import os
 from pathlib import Path
 import re
 
@@ -86,17 +87,19 @@ def configure_logging(
     *,
     max_bytes: int = DEFAULT_MAX_BYTES,
     backup_count: int = DEFAULT_BACKUP_COUNT,
-    stream_stderr: bool = False,
+    stream_stderr: bool | None = None,
 ) -> logging.Logger:
     """Configure the GHOST rotating file logger idempotently.
 
     Creates ``log_dir`` if missing and writes UTF-8 logs to ``backend.log``
     with size-based rotation. Repeated calls with the same configuration do
-    not attach duplicate handlers.
+    not attach duplicate handlers. Passing ``stream_stderr=None`` preserves
+    any existing managed stderr handler state.
     """
     target_dir = Path(log_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     log_file = (target_dir / LOG_FILENAME).resolve()
+    normalized_log_file = os.path.normcase(str(log_file))
     numeric_level = _parse_level(level)
 
     logger = logging.getLogger(LOGGER_NAME)
@@ -117,9 +120,9 @@ def configure_logging(
         if not getattr(handler, "_ghost_managed", False):
             continue
         if isinstance(handler, RotatingFileHandler):
-            current_path = Path(handler.baseFilename).resolve()
+            current_path = os.path.normcase(str(Path(handler.baseFilename).resolve()))
             same_config = (
-                current_path == log_file
+                current_path == normalized_log_file
                 and handler.maxBytes == max_bytes
                 and handler.backupCount == backup_count
             )
@@ -130,7 +133,7 @@ def configure_logging(
             else:
                 stale_handlers.append(handler)
         elif getattr(handler, "_ghost_stderr", False):
-            if stream_stderr and not existing_stderr_match:
+            if stream_stderr is not False and not existing_stderr_match:
                 handler.setLevel(numeric_level)
                 handler.setFormatter(formatter)
                 existing_stderr_match = True
@@ -157,7 +160,7 @@ def configure_logging(
         file_handler._ghost_managed = True  # type: ignore[attr-defined]
         logger.addHandler(file_handler)
 
-    if stream_stderr and not existing_stderr_match:
+    if stream_stderr is True and not existing_stderr_match:
         stream_handler = logging.StreamHandler()
         stream_handler.setLevel(numeric_level)
         stream_handler.setFormatter(formatter)

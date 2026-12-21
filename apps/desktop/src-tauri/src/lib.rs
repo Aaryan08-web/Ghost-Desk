@@ -1,41 +1,70 @@
-use std::{process::{Child, Command, Stdio}, sync::Mutex, thread, time::Duration};
+mod backend;
+
+use std::sync::Mutex;
+
+use backend::{BackendConfig, BackendManager};
 use tauri::{Manager, RunEvent};
 
-struct BackendProcess(Mutex<Option<Child>>);
-
-#[cfg_attr(debug_assertions, allow(unused_variables))]
-fn start_backend(app: &tauri::App) -> Result<Child, String> {
-    // Development uses the project venv. Production uses the PyInstaller sidecar.
-    #[cfg(debug_assertions)]
-    let mut command = {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../backend");
-        let python = root.join(".venv/Scripts/python.exe");
-        let mut c = if python.exists() { Command::new(python) } else { Command::new("py") };
-        c.current_dir(&root).args(["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000"]);
-        c
-    };
-    #[cfg(not(debug_assertions))]
-    let mut command = {
-        let sidecar = app.path().resource_dir().map_err(|e| e.to_string())?.join("ghost-backend.exe");
-        let mut c = Command::new(sidecar);
-        c
-    };
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    command.spawn().map_err(|e| format!("Could not start GHOST engine: {e}"))
-}
+struct BackendState(Mutex<Option<BackendManager>>);
 
 #[tauri::command]
-fn app_version() -> &'static str { env!("CARGO_PKG_VERSION") }
+fn app_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+fn start_managed_backend(app: &tauri::App) -> Result<BackendManager, backend::BackendError> {
+    #[cfg(debug_assertions)]
+    let spec = {
+        let _ = app;
+        backend::dev_launch_spec()?
+    };
+
+    #[cfg(not(debug_assertions))]
+    let spec = {
+        let resource_dir = app
+            .path()
+            .resource_dir()
+            .map_err(|e| backend::BackendError::SpawnFailed(e.to_string()))?;
+        backend::release_launch_spec(resource_dir)?
+    };
+
+    BackendManager::start_with_spec(spec, BackendConfig::default())
+}
+
+fn store_backend_manager(state: &BackendState, manager: BackendManager) {
+    let mut guard = state.0.lock().unwrap_or_else(|poison| poison.into_inner());
+    *guard = Some(manager);
+}
+
+fn shutdown_managed_backend(handle: &tauri::AppHandle) {
+    let Some(state) = handle.try_state::<BackendState>() else {
+        return;
+    };
+    let manager = {
+        let mut guard = state.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        guard.take()
+    };
+    if let Some(mut manager) = manager {
+        let outcome = manager.shutdown();
+        eprintln!("GHOST backend shutdown outcome: {outcome:?}");
+    }
+}
 
 pub fn run() {
     let app = tauri::Builder::default()
-        .manage(BackendProcess(Mutex::new(None)))
+        .manage(BackendState(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![app_version])
         .setup(|app| {
-            let child = start_backend(app).map_err(std::io::Error::other)?;
-            *app.state::<BackendProcess>().0.lock().unwrap() = Some(child);
-            // Give the local API a moment to bind before the UI's first health check.
-            thread::sleep(Duration::from_millis(350));
+            let manager = start_managed_backend(app).map_err(|err| {
+                eprintln!("GHOST backend startup failed: {err}");
+                std::io::Error::other(err.to_string())
+            })?;
+            eprintln!(
+                "GHOST backend ready (instance_id={})",
+                manager.instance_id()
+            );
+            let state = app.state::<BackendState>();
+            store_backend_manager(&state, manager);
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -43,11 +72,7 @@ pub fn run() {
 
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
-            if let Some(state) = handle.try_state::<BackendProcess>() {
-                if let Ok(mut guard) = state.0.lock() {
-                    if let Some(mut child) = guard.take() { let _ = child.kill(); let _ = child.wait(); }
-                }
-            }
+            shutdown_managed_backend(handle);
         }
     });
 }

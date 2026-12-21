@@ -441,3 +441,56 @@ def test_runner_eof_shutdown_and_lifespan_teardown(tmp_path: Path) -> None:
     log_text = (log_dir / LOG_FILENAME).read_text(encoding="utf-8")
     assert "shutdown_requested source=stdin_eof" in log_text
     assert "backend_shutdown_complete" in log_text
+
+
+def test_runner_and_lifespan_share_log_dir_from_dotenv(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Runner and FastAPI lifespan must write to the same .env LOG_DIR without dropping handlers."""
+    env_log_dir = tmp_path / "dotenv-logs"
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"LOG_DIR={env_log_dir}\n", encoding="utf-8")
+    db_path = tmp_path / "dotenv-test.db"
+
+    monkeypatch.delenv("LOG_DIR", raising=False)
+    monkeypatch.setenv("DATABASE_PATH", str(db_path))
+
+    from app.core.config import RuntimePaths
+
+    fake_paths = RuntimePaths(
+        env_file=env_file,
+        database_path=db_path,
+        log_dir=tmp_path / "unused-default-logs",
+    )
+    with patch("app.core.config.resolve_runtime_paths", return_value=fake_paths):
+        get_settings.cache_clear()
+        settings = get_settings()
+        assert Path(settings.log_dir) == env_log_dir
+
+        logger = configure_logging(settings.log_dir, settings.log_level, stream_stderr=True)
+        initial_handlers = list(logger.handlers)
+        assert len(initial_handlers) == 2  # rotating file + stderr
+
+        with TestClient(app) as client:
+            response = client.get("/api/health")
+
+        assert response.status_code == 200
+        # Lifespan must preserve both existing managed handlers without duplicating or dropping.
+        assert logger.handlers == initial_handlers
+
+    _close_ghost_handlers()
+    log_file = env_log_dir / LOG_FILENAME
+    assert log_file.exists()
+    assert not (tmp_path / "unused-default-logs").exists()
+    content = log_file.read_text(encoding="utf-8")
+    assert "backend_starting" in content
+    assert "backend_shutdown_complete" in content
+
+
+def test_conftest_isolates_log_dir_from_localappdata() -> None:
+    import tempfile
+
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    configured_log_dir = Path(os.environ["LOG_DIR"]).resolve()
+    assert configured_log_dir.is_relative_to(temp_root)
+    assert "ghost-pytest-" in str(configured_log_dir)
