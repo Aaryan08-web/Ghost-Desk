@@ -1,25 +1,175 @@
-import { useEffect, useState } from 'react'
-import { Activity, AudioWaveform, BrainCircuit, Cpu, Globe2, MessageSquare, Mic, Send, Settings2, ShieldCheck, Sparkles } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { Activity, AudioWaveform, BrainCircuit, Cpu, Globe2, MessageSquare, Mic, RefreshCw, Send, Settings2, ShieldCheck, Sparkles } from 'lucide-react'
 
 const API = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000/api'
+const POLL_INTERVAL_MS = 850
+
 type Message = { role: 'user' | 'assistant'; content: string }
+type LifecycleState = 'starting' | 'ready' | 'failed' | 'stopping' | 'stopped'
+type BackendStatus = {
+  state: LifecycleState
+  message: string
+  pid: number | null
+  instance_id: string | null
+  attempt: number
+  retry_allowed: boolean
+}
+
+const STATE_LABELS: Record<LifecycleState, string> = {
+  starting: 'Connecting to GHOST Engine…',
+  ready: 'Backend connected',
+  failed: 'Backend unavailable',
+  stopping: 'Shutting down…',
+  stopped: 'Backend stopped',
+}
+
 export default function App() {
   const [messages, setMessages] = useState<Message[]>([{ role: 'assistant', content: 'Good day. GHOST desktop is online. Choose a model and start a conversation.' }])
   const [text, setText] = useState('')
   const [provider, setProvider] = useState<'local' | 'cloud'>('local')
   const [conversationId, setConversationId] = useState<string>()
   const [busy, setBusy] = useState(false)
-  const [status, setStatus] = useState('Connecting')
+  const [backend, setBackend] = useState<BackendStatus>({
+    state: 'starting',
+    message: 'Connecting to GHOST Engine…',
+    pid: null,
+    instance_id: null,
+    attempt: 0,
+    retry_allowed: false,
+  })
+  const [configReady, setConfigReady] = useState(false)
   const [modelInfo, setModelInfo] = useState('Loading model configuration')
+  const [retrying, setRetrying] = useState(false)
+  const lastLoadedInstanceRef = useRef<string | null>(null)
+  const mountedRef = useRef(true)
+
+  const loadConfig = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const response = await fetch(`${API}/config`, { signal })
+      if (!response.ok) throw new Error('Config request failed')
+      const c = await response.json()
+      if (!mountedRef.current) return
+      setModelInfo(`Local: ${c.local_model} · Cloud: ${c.cloud_configured ? c.cloud_model : 'not configured'}`)
+      setConfigReady(true)
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return
+      if (!mountedRef.current) return
+      setModelInfo('Model configuration unavailable')
+      setConfigReady(false)
+    }
+  }, [])
 
   useEffect(() => {
-    fetch(`${API}/health`).then(r => { if (!r.ok) throw new Error(); setStatus('Backend connected') }).catch(() => setStatus('Backend offline'))
-    fetch(`${API}/config`).then(r => r.json()).then(c => setModelInfo(`Local: ${c.local_model} · Cloud: ${c.cloud_configured ? c.cloud_model : 'not configured'}`)).catch(() => setModelInfo('Model configuration unavailable'))
+    mountedRef.current = true
+    const inTauri = isTauri()
+    const abortController = new AbortController()
+
+    async function pollStatus() {
+      if (!mountedRef.current) return
+      if (inTauri) {
+        try {
+          const next = await invoke<BackendStatus>('backend_status')
+          if (!mountedRef.current) return
+          setBackend(next)
+          if (next.state !== 'ready') {
+            setConfigReady(false)
+            lastLoadedInstanceRef.current = null
+            if (next.state === 'starting') setModelInfo('Loading model configuration')
+            else if (next.state === 'failed') setModelInfo('Backend unavailable')
+          }
+        } catch {
+          if (!mountedRef.current) return
+          setConfigReady(false)
+          setBackend(prev => ({
+            ...prev,
+            state: 'failed',
+            message: 'Unable to query GHOST backend status.',
+            retry_allowed: true,
+          }))
+        }
+        return
+      }
+
+      // Browser-only development fallback: do not invoke Tauri commands outside Tauri.
+      try {
+        const res = await fetch(`${API}/health`, { signal: abortController.signal })
+        if (!res.ok) throw new Error('Unhealthy')
+        const data = await res.json()
+        if (!mountedRef.current) return
+        setBackend({
+          state: 'ready',
+          message: 'GHOST backend connected',
+          pid: null,
+          instance_id: data.instance_id ?? 'browser-dev',
+          attempt: 1,
+          retry_allowed: false,
+        })
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') return
+        if (!mountedRef.current) return
+        setConfigReady(false)
+        setBackend({
+          state: 'failed',
+          message: 'Could not reach GHOST backend on 127.0.0.1:8000.',
+          pid: null,
+          instance_id: null,
+          attempt: 1,
+          retry_allowed: false,
+        })
+      }
+    }
+
+    void pollStatus()
+    const timer = window.setInterval(() => { void pollStatus() }, POLL_INTERVAL_MS)
+    return () => {
+      mountedRef.current = false
+      abortController.abort()
+      window.clearInterval(timer)
+    }
   }, [])
+
+  useEffect(() => {
+    if (backend.state !== 'ready') return
+    const key = backend.instance_id ?? 'ready'
+    if (lastLoadedInstanceRef.current === key && configReady) return
+    lastLoadedInstanceRef.current = key
+    const controller = new AbortController()
+    void loadConfig(controller.signal)
+    return () => controller.abort()
+  }, [backend.state, backend.instance_id, configReady, loadConfig])
+
+  async function retryConnection() {
+    if (!isTauri() || retrying || !backend.retry_allowed) return
+    setRetrying(true)
+    try {
+      const next = await invoke<BackendStatus>('retry_backend')
+      if (!mountedRef.current) return
+      setBackend(next)
+      setConfigReady(false)
+      lastLoadedInstanceRef.current = null
+    } catch (error) {
+      if (!mountedRef.current) return
+      setBackend(prev => ({
+        ...prev,
+        state: 'failed',
+        message: error instanceof Error ? error.message : String(error),
+        retry_allowed: true,
+      }))
+    } finally {
+      if (mountedRef.current) setRetrying(false)
+    }
+  }
+
+  const chatEnabled = backend.state === 'ready' && configReady
+  const statusLabel = backend.state === 'ready' && !configReady
+    ? 'Checking configuration…'
+    : STATE_LABELS[backend.state]
+  const statusClass = backend.state === 'ready' && !configReady ? 'starting' : backend.state
 
   async function send() {
     const value = text.trim()
-    if (!value || busy) return
+    if (!value || busy || !chatEnabled) return
     setMessages(old => [...old, { role: 'user', content: value }])
     setText(''); setBusy(true)
     try {
@@ -33,6 +183,18 @@ export default function App() {
       setMessages(old => [...old, { role: 'assistant', content: `I couldn't complete that request: ${error instanceof Error ? error.message : 'Unknown error'}` }])
     } finally { setBusy(false) }
   }
+
+  const composerPlaceholder = chatEnabled
+    ? 'Message GHOST…'
+    : backend.state === 'starting'
+      ? 'Connecting to GHOST Engine…'
+      : backend.state === 'failed'
+        ? 'Backend unavailable — retry connection to continue'
+        : backend.state === 'stopping'
+          ? 'Shutting down…'
+          : backend.state === 'stopped'
+            ? 'Backend stopped'
+            : 'Waiting for model configuration…'
 
   return <main className="shell">
     <aside className="sidebar">
@@ -48,15 +210,34 @@ export default function App() {
       <div className="sidefoot"><ShieldCheck size={16}/> Permission-aware desktop assistant</div>
     </aside>
     <section className="main">
-      <header><div><div className="eyebrow">PERSONAL INTELLIGENCE / CONSOLE</div><h1>Good day.</h1><p>Your assistant is ready when you are.</p></div><div className="status"><i/> {status}</div></header>
+      <header>
+        <div><div className="eyebrow">PERSONAL INTELLIGENCE / CONSOLE</div><h1>Good day.</h1><p>Your assistant is ready when you are.</p></div>
+        <div className={`status ${statusClass}`} role="status" aria-live="polite"><i/> {statusLabel}</div>
+      </header>
       <section className="hero">
         <div className="orb"><div className="orbcore"><AudioWaveform size={48}/></div></div>
         <div className="heroCopy"><div className="eyebrow">GHOST CORE · DESKTOP EDITION</div><h2>Intelligence, at your command.</h2><p>Cloud and local model connectivity, unified through one assistant interface.</p><div className="chips"><span><Sparkles size={13}/> Hybrid AI</span><span><ShieldCheck size={13}/> Local-first</span></div></div>
       </section>
       <section className="chat">
-        <div className="chathead"><div><b>Conversation</b><small>{modelInfo}</small></div><select value={provider} onChange={e => setProvider(e.target.value as 'local'|'cloud')}><option value="local">Local model</option><option value="cloud">Cloud model</option></select></div>
+        <div className="chathead"><div><b>Conversation</b><small>{modelInfo}</small></div><select value={provider} disabled={!chatEnabled} aria-label="AI provider" onChange={e => setProvider(e.target.value as 'local'|'cloud')}><option value="local">Local model</option><option value="cloud">Cloud model</option></select></div>
+        {!chatEnabled && (
+          <div className={`backendBanner ${statusClass}`} role="alert">
+            <span>{backend.message}</span>
+            {isTauri() && (backend.state === 'failed' || backend.state === 'stopped') && backend.retry_allowed && (
+              <button
+                type="button"
+                className="retryBtn"
+                onClick={() => { void retryConnection() }}
+                disabled={retrying}
+                aria-label="Retry backend connection"
+              >
+                <RefreshCw size={13}/> {retrying ? 'Retrying…' : 'Retry connection'}
+              </button>
+            )}
+          </div>
+        )}
         <div className="messages">{messages.map((m,i)=><div className={`message ${m.role}`} key={i}><div className="avatar">{m.role==='assistant'?'G':'YOU'}</div><div><small>{m.role==='assistant'?'GHOST':'YOU'}</small><p>{m.content}</p></div></div>)}{busy && <div className="thinking">GHOST is thinking…</div>}</div>
-        <form className="composer" onSubmit={e => { e.preventDefault(); void send() }}><input value={text} onChange={e=>setText(e.target.value)} placeholder="Message GHOST…" aria-label="Message GHOST"/><button disabled={busy || !text.trim()} aria-label="Send message"><Send size={18}/></button></form>
+        <form className="composer" onSubmit={e => { e.preventDefault(); void send() }}><input value={text} disabled={!chatEnabled} onChange={e=>setText(e.target.value)} placeholder={composerPlaceholder} aria-label="Message GHOST"/><button type="submit" disabled={!chatEnabled || busy || !text.trim()} aria-label="Send message"><Send size={18}/></button></form>
       </section>
       <footer><Mic size={14}/> Voice and wake-word services are being added in the next milestone <span>·</span> {modelInfo}</footer>
     </section>

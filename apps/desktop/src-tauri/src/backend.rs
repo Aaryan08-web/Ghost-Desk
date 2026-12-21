@@ -19,10 +19,12 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::ExitStatus;
-use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
@@ -136,6 +138,7 @@ pub enum BackendError {
         timeout: Duration,
         last_error: Option<String>,
     },
+    Cancelled,
 }
 
 impl fmt::Display for BackendError {
@@ -192,6 +195,7 @@ impl fmt::Display for BackendError {
                     timeout.as_secs_f32()
                 ),
             },
+            Self::Cancelled => write!(f, "GHOST backend startup was cancelled."),
         }
     }
 }
@@ -203,6 +207,313 @@ pub enum ShutdownOutcome {
     AlreadyStopped,
     Graceful { code: Option<i32> },
     Forced { code: Option<i32> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LifecycleState {
+    Starting,
+    Ready,
+    Failed,
+    Stopping,
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BackendStatus {
+    pub state: LifecycleState,
+    pub message: String,
+    pub pid: Option<u32>,
+    pub instance_id: Option<String>,
+    pub attempt: u64,
+    pub retry_allowed: bool,
+}
+
+struct RuntimeInner {
+    state: LifecycleState,
+    message: String,
+    attempt: u64,
+    shutdown_requested: bool,
+    worker_active: bool,
+    last_error: Option<String>,
+    manager: Option<BackendManager>,
+}
+
+/// Thread-safe runtime state coordinator owning the single `BackendManager`.
+pub struct BackendRuntime {
+    inner: Mutex<RuntimeInner>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+impl Default for BackendRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BackendRuntime {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(RuntimeInner {
+                state: LifecycleState::Stopped,
+                message: "Backend stopped".to_string(),
+                attempt: 0,
+                shutdown_requested: false,
+                worker_active: false,
+                last_error: None,
+                manager: None,
+            }),
+            worker: Mutex::new(None),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_flag)
+    }
+
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, RuntimeInner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn lock_worker(&self) -> std::sync::MutexGuard<'_, Option<JoinHandle<()>>> {
+        self.worker.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn snapshot_locked(inner: &RuntimeInner) -> BackendStatus {
+        let (pid, instance_id) = match inner.manager.as_ref() {
+            Some(m)
+                if matches!(
+                    inner.state,
+                    LifecycleState::Ready | LifecycleState::Stopping
+                ) =>
+            {
+                (m.pid(), Some(m.instance_id().to_string()))
+            }
+            _ => (None, None),
+        };
+        let retry_allowed = !inner.shutdown_requested
+            && !inner.worker_active
+            && matches!(
+                inner.state,
+                LifecycleState::Failed | LifecycleState::Stopped
+            );
+
+        BackendStatus {
+            state: inner.state,
+            message: inner.message.clone(),
+            pid,
+            instance_id,
+            attempt: inner.attempt,
+            retry_allowed,
+        }
+    }
+
+    pub fn status(&self) -> BackendStatus {
+        let exited_manager = {
+            let mut inner = self.lock_inner();
+            let unexpected_exit = if inner.state == LifecycleState::Ready {
+                if let Some(manager) = inner.manager.as_mut() {
+                    match manager.check_process_exited() {
+                        Some(code) => Some(code),
+                        None => None,
+                    }
+                } else {
+                    Some(None)
+                }
+            } else {
+                None
+            };
+
+            if let Some(code) = unexpected_exit {
+                let message = match code {
+                    Some(c) => format!("GHOST backend exited unexpectedly (exit code {c})."),
+                    None => "GHOST backend exited unexpectedly.".to_string(),
+                };
+                let dropped = inner.manager.take();
+                inner.state = LifecycleState::Failed;
+                inner.message = message.clone();
+                inner.last_error = Some(message);
+                inner.worker_active = false;
+                (dropped, Self::snapshot_locked(&inner))
+            } else {
+                return Self::snapshot_locked(&inner);
+            }
+        };
+
+        if let Some(mut manager) = exited_manager.0 {
+            let _ = manager.shutdown();
+        }
+        exited_manager.1
+    }
+
+    pub fn begin_start(&self, allow_initial: bool) -> Result<u64, String> {
+        let mut inner = self.lock_inner();
+        if inner.shutdown_requested {
+            return Err("GHOST is shutting down.".to_string());
+        }
+        if inner.worker_active || inner.state == LifecycleState::Starting {
+            return Err("GHOST backend startup is already in progress.".to_string());
+        }
+        if inner.state == LifecycleState::Ready {
+            return Err("GHOST backend is already running.".to_string());
+        }
+        if inner.state == LifecycleState::Stopping {
+            return Err("GHOST backend is shutting down.".to_string());
+        }
+        if !allow_initial
+            && !matches!(
+                inner.state,
+                LifecycleState::Failed | LifecycleState::Stopped
+            )
+        {
+            return Err("Retry is not allowed in the current backend state.".to_string());
+        }
+
+        inner.attempt += 1;
+        inner.state = LifecycleState::Starting;
+        inner.message = "Connecting to GHOST Engine…".to_string();
+        inner.last_error = None;
+        inner.worker_active = true;
+        Ok(inner.attempt)
+    }
+
+    pub fn finish_start_success(&self, attempt: u64, mut manager: BackendManager) -> bool {
+        let should_store = {
+            let mut inner = self.lock_inner();
+            if inner.shutdown_requested
+                || inner.state == LifecycleState::Stopping
+                || inner.state == LifecycleState::Stopped
+                || attempt != inner.attempt
+            {
+                if attempt == inner.attempt {
+                    inner.worker_active = false;
+                }
+                false
+            } else {
+                inner.state = LifecycleState::Ready;
+                inner.message = "GHOST backend connected".to_string();
+                inner.last_error = None;
+                inner.worker_active = false;
+                inner.manager = Some(manager);
+                return true;
+            }
+        };
+        if !should_store {
+            let _ = manager.shutdown();
+        }
+        false
+    }
+
+    pub fn finish_start_failure(&self, attempt: u64, error_message: String) {
+        let mut inner = self.lock_inner();
+        if inner.shutdown_requested
+            || inner.state == LifecycleState::Stopping
+            || inner.state == LifecycleState::Stopped
+            || attempt != inner.attempt
+        {
+            if attempt == inner.attempt {
+                inner.worker_active = false;
+            }
+            return;
+        }
+        inner.state = LifecycleState::Failed;
+        inner.message = error_message.clone();
+        inner.last_error = Some(error_message);
+        inner.worker_active = false;
+    }
+
+    pub fn spawn_start<F>(
+        self: &Arc<Self>,
+        allow_initial: bool,
+        starter: F,
+    ) -> Result<BackendStatus, String>
+    where
+        F: FnOnce(Arc<AtomicBool>) -> Result<BackendManager, BackendError> + Send + 'static,
+    {
+        let attempt = self.begin_start(allow_initial)?;
+        let status = self.status();
+
+        // Join any previously finished worker before replacing the handle.
+        if let Some(prev) = self.lock_worker().take() {
+            let _ = prev.join();
+        }
+
+        let runtime = Arc::clone(self);
+        let cancel = self.cancel_flag();
+        let handle = thread::Builder::new()
+            .name(format!("ghost-backend-start-{attempt}"))
+            .spawn(move || match starter(cancel) {
+                Ok(manager) => {
+                    let pid = manager.pid();
+                    let instance_id = manager.instance_id().to_string();
+                    if runtime.finish_start_success(attempt, manager) {
+                        eprintln!(
+                            "GHOST backend ready (attempt={attempt}, pid={pid:?}, instance_id={instance_id})"
+                        );
+                    } else {
+                        eprintln!(
+                            "GHOST backend startup completed after shutdown/supersede (attempt={attempt}); cleaned up."
+                        );
+                    }
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    if !matches!(err, BackendError::Cancelled) {
+                        eprintln!("GHOST backend startup failed (attempt={attempt}): {message}");
+                    }
+                    runtime.finish_start_failure(attempt, message);
+                }
+            })
+            .map_err(|e| {
+                let message = format!("Failed to spawn backend startup worker: {e}");
+                self.finish_start_failure(attempt, message.clone());
+                message
+            })?;
+
+        *self.lock_worker() = Some(handle);
+        Ok(status)
+    }
+
+    pub fn shutdown(&self) -> ShutdownOutcome {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+
+        let manager = {
+            let mut inner = self.lock_inner();
+            inner.shutdown_requested = true;
+            if inner.state != LifecycleState::Stopped {
+                inner.state = LifecycleState::Stopping;
+                inner.message = "Shutting down…".to_string();
+            }
+            inner.manager.take()
+        };
+
+        let mut outcome = ShutdownOutcome::AlreadyStopped;
+        if let Some(mut manager) = manager {
+            outcome = manager.shutdown();
+        }
+
+        // Wait for any in-flight startup worker to observe cancellation and clean up.
+        if let Some(worker) = self.lock_worker().take() {
+            let _ = worker.join();
+        }
+
+        // Guarantee no manager could remain stored after the worker exits.
+        let leftover = {
+            let mut inner = self.lock_inner();
+            let leftover = inner.manager.take();
+            inner.worker_active = false;
+            inner.state = LifecycleState::Stopped;
+            inner.message = "Backend stopped".to_string();
+            leftover
+        };
+        if let Some(mut manager) = leftover {
+            outcome = manager.shutdown();
+        }
+
+        outcome
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -903,8 +1214,20 @@ pub struct BackendManager {
 
 impl BackendManager {
     /// Create the Job Object, spawn the backend atomically inside it, and poll for readiness.
+    #[cfg(test)]
     pub fn start_with_spec(spec: LaunchSpec, config: BackendConfig) -> Result<Self, BackendError> {
-        Self::start_with_hooks(spec, config, JobObject::create, |req, job| {
+        let cancel = Arc::new(AtomicBool::new(false));
+        Self::start_with_spec_cancellable(spec, config, cancel)
+    }
+
+    /// Create the Job Object, spawn the backend atomically inside it, and poll for readiness
+    /// while observing `cancel` so shutdown during startup aborts promptly.
+    pub fn start_with_spec_cancellable(
+        spec: LaunchSpec,
+        config: BackendConfig,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, BackendError> {
+        Self::start_with_hooks(spec, config, cancel, JobObject::create, |req, job| {
             platform::spawn_in_job(req, job)
         })
     }
@@ -912,6 +1235,7 @@ impl BackendManager {
     fn start_with_hooks<J, S>(
         spec: LaunchSpec,
         config: BackendConfig,
+        cancel: Arc<AtomicBool>,
         job_creator: J,
         spawner: S,
     ) -> Result<Self, BackendError>
@@ -919,6 +1243,9 @@ impl BackendManager {
         J: FnOnce() -> Result<JobObject, String>,
         S: FnOnce(&SpawnRequest, &JobObject) -> Result<(ManagedProcess, File), String>,
     {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(BackendError::Cancelled);
+        }
         check_port_available(&config.host, config.port)?;
 
         // Create and configure the Job Object BEFORE spawning so no race exists.
@@ -937,7 +1264,7 @@ impl BackendManager {
             shutdown_completed: false,
         };
 
-        if let Err(err) = manager.wait_until_ready() {
+        if let Err(err) = manager.wait_until_ready(&cancel) {
             let _ = manager.shutdown();
             return Err(err);
         }
@@ -953,11 +1280,25 @@ impl BackendManager {
         self.process.as_ref().map(ManagedProcess::pid)
     }
 
-    fn wait_until_ready(&mut self) -> Result<(), BackendError> {
+    /// Non-blocking check returning `Some(exit_code)` if the backend process exited.
+    pub fn check_process_exited(&mut self) -> Option<Option<i32>> {
+        let process = self.process.as_mut()?;
+        match process.try_wait() {
+            Ok(Some(status)) => Some(status.code()),
+            Ok(None) => None,
+            Err(_) => Some(None),
+        }
+    }
+
+    fn wait_until_ready(&mut self, cancel: &AtomicBool) -> Result<(), BackendError> {
         let deadline = Instant::now() + self.config.startup_timeout;
         let mut last_error: Option<String>;
 
         loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(BackendError::Cancelled);
+            }
+
             if let Some(process) = self.process.as_mut() {
                 match process.try_wait() {
                     Ok(Some(status)) => {
@@ -1295,8 +1636,9 @@ mod tests {
             shutdown_completed: false,
         };
         let started = Instant::now();
+        let cancel = AtomicBool::new(false);
         let err = manager
-            .wait_until_ready()
+            .wait_until_ready(&cancel)
             .err()
             .expect("should detect early exit");
         assert_eq!(err, BackendError::EarlyExit { code: Some(7) });
@@ -1321,6 +1663,7 @@ mod tests {
                 shutdown_timeout: Duration::from_secs(2),
                 ..BackendConfig::default()
             },
+            Arc::new(AtomicBool::new(false)),
             || Err("simulated job creation failure".to_string()),
             |_req, _job| {
                 spawner_flag.store(true, Ordering::SeqCst);
@@ -1354,6 +1697,7 @@ mod tests {
                 shutdown_timeout: Duration::from_secs(2),
                 ..BackendConfig::default()
             },
+            Arc::new(AtomicBool::new(false)),
             JobObject::create,
             |_req, job| {
                 let req = SpawnRequest {
@@ -1486,5 +1830,110 @@ mod tests {
         #[cfg(windows)]
         assert!(wait_pid_dead(pid, Duration::from_secs(5)));
         assert_eq!(manager.shutdown(), ShutdownOutcome::AlreadyStopped);
+    }
+
+    #[test]
+    fn backend_status_serializes_expected_fields() {
+        let status = BackendStatus {
+            state: LifecycleState::Ready,
+            message: "GHOST backend connected".to_string(),
+            pid: Some(12345),
+            instance_id: Some("abc-123".to_string()),
+            attempt: 1,
+            retry_allowed: false,
+        };
+        let value = serde_json::to_value(&status).expect("serialize status");
+        assert_eq!(value["state"], "ready");
+        assert_eq!(value["message"], "GHOST backend connected");
+        assert_eq!(value["pid"], 12345);
+        assert_eq!(value["instance_id"], "abc-123");
+        assert_eq!(value["attempt"], 1);
+        assert_eq!(value["retry_allowed"], false);
+    }
+
+    #[test]
+    fn runtime_transitions_prevent_duplicate_start_and_allow_retry_after_failure() {
+        let runtime = BackendRuntime::new();
+        assert_eq!(runtime.status().state, LifecycleState::Stopped);
+        assert!(runtime.status().retry_allowed);
+
+        let attempt1 = runtime.begin_start(true).expect("initial start");
+        assert_eq!(attempt1, 1);
+        assert_eq!(runtime.status().state, LifecycleState::Starting);
+        assert!(!runtime.status().retry_allowed);
+        assert!(runtime.begin_start(false).is_err());
+
+        runtime.finish_start_failure(attempt1, "simulated failure".to_string());
+        let failed = runtime.status();
+        assert_eq!(failed.state, LifecycleState::Failed);
+        assert_eq!(failed.message, "simulated failure");
+        assert!(failed.retry_allowed);
+
+        let attempt2 = runtime.begin_start(false).expect("retry after failure");
+        assert_eq!(attempt2, 2);
+        assert_eq!(runtime.status().state, LifecycleState::Starting);
+        // Stale attempt failure must not overwrite attempt 2.
+        runtime.finish_start_failure(attempt1, "stale failure".to_string());
+        assert_eq!(runtime.status().state, LifecycleState::Starting);
+    }
+
+    #[test]
+    fn runtime_detects_unexpected_process_exit_and_allows_retry() {
+        let runtime = BackendRuntime::new();
+        let attempt = runtime.begin_start(true).expect("start");
+        let (job, process, stdin) =
+            spawn_inline_python_in_job("import sys; sys.exit(9)", &Uuid::new_v4().to_string());
+        let pid = process.pid();
+        let manager = BackendManager {
+            process: Some(process),
+            stdin: Some(stdin),
+            job: Some(job),
+            instance_id: Uuid::new_v4().to_string(),
+            config: BackendConfig {
+                shutdown_timeout: Duration::from_millis(200),
+                ..BackendConfig::default()
+            },
+            shutdown_completed: false,
+        };
+        assert!(runtime.finish_start_success(attempt, manager));
+        #[cfg(windows)]
+        assert!(wait_pid_dead(pid, Duration::from_secs(5)));
+
+        let status = runtime.status();
+        assert_eq!(status.state, LifecycleState::Failed);
+        assert!(status.retry_allowed);
+        assert!(status.pid.is_none());
+        assert!(status.message.contains("exited unexpectedly"));
+    }
+
+    #[test]
+    fn runtime_shuts_down_manager_completed_after_shutdown_requested() {
+        let runtime = BackendRuntime::new();
+        let attempt = runtime.begin_start(true).expect("start");
+        let _ = runtime.shutdown();
+        assert_eq!(runtime.status().state, LifecycleState::Stopped);
+
+        let (job, process, stdin) =
+            spawn_inline_python_in_job("import time; time.sleep(60)", &Uuid::new_v4().to_string());
+        let pid = process.pid();
+        let manager = BackendManager {
+            process: Some(process),
+            stdin: Some(stdin),
+            job: Some(job),
+            instance_id: Uuid::new_v4().to_string(),
+            config: BackendConfig {
+                shutdown_timeout: Duration::from_millis(250),
+                ..BackendConfig::default()
+            },
+            shutdown_completed: false,
+        };
+
+        // Must reject storing the live manager AND immediately shut it down.
+        assert!(!runtime.finish_start_success(attempt, manager));
+        #[cfg(windows)]
+        assert!(wait_pid_dead(pid, Duration::from_secs(5)));
+        assert_eq!(runtime.status().state, LifecycleState::Stopped);
+        assert!(runtime.status().pid.is_none());
+        assert!(runtime.status().instance_id.is_none());
     }
 }

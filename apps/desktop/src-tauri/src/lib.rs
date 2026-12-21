@@ -1,71 +1,75 @@
 mod backend;
 
-use std::sync::Mutex;
+use std::sync::Arc;
 
-use backend::{BackendConfig, BackendManager};
+use backend::{BackendConfig, BackendManager, BackendRuntime, BackendStatus};
 use tauri::{Manager, RunEvent};
 
-struct BackendState(Mutex<Option<BackendManager>>);
+struct BackendState(Arc<BackendRuntime>);
 
 #[tauri::command]
 fn app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-fn start_managed_backend(app: &tauri::App) -> Result<BackendManager, backend::BackendError> {
+#[tauri::command]
+fn backend_status(state: tauri::State<'_, BackendState>) -> BackendStatus {
+    state.0.status()
+}
+
+fn resolve_launch_spec(
+    handle: &tauri::AppHandle,
+) -> Result<backend::LaunchSpec, backend::BackendError> {
     #[cfg(debug_assertions)]
-    let spec = {
-        let _ = app;
-        backend::dev_launch_spec()?
-    };
+    {
+        let _ = handle;
+        backend::dev_launch_spec()
+    }
 
     #[cfg(not(debug_assertions))]
-    let spec = {
-        let resource_dir = app
+    {
+        let resource_dir = handle
             .path()
             .resource_dir()
             .map_err(|e| backend::BackendError::SpawnFailed(e.to_string()))?;
-        backend::release_launch_spec(resource_dir)?
-    };
-
-    BackendManager::start_with_spec(spec, BackendConfig::default())
-}
-
-fn store_backend_manager(state: &BackendState, manager: BackendManager) {
-    let mut guard = state.0.lock().unwrap_or_else(|poison| poison.into_inner());
-    *guard = Some(manager);
-}
-
-fn shutdown_managed_backend(handle: &tauri::AppHandle) {
-    let Some(state) = handle.try_state::<BackendState>() else {
-        return;
-    };
-    let manager = {
-        let mut guard = state.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        guard.take()
-    };
-    if let Some(mut manager) = manager {
-        let outcome = manager.shutdown();
-        eprintln!("GHOST backend shutdown outcome: {outcome:?}");
+        backend::release_launch_spec(resource_dir)
     }
 }
 
+fn launch_async(
+    runtime: &Arc<BackendRuntime>,
+    handle: tauri::AppHandle,
+    allow_initial: bool,
+) -> Result<BackendStatus, String> {
+    runtime.spawn_start(allow_initial, move |cancel| {
+        let spec = resolve_launch_spec(&handle)?;
+        BackendManager::start_with_spec_cancellable(spec, BackendConfig::default(), cancel)
+    })
+}
+
+#[tauri::command]
+fn retry_backend(
+    handle: tauri::AppHandle,
+    state: tauri::State<'_, BackendState>,
+) -> Result<BackendStatus, String> {
+    launch_async(&state.0, handle, false)
+}
+
 pub fn run() {
+    let runtime = Arc::new(BackendRuntime::new());
     let app = tauri::Builder::default()
-        .manage(BackendState(Mutex::new(None)))
-        .invoke_handler(tauri::generate_handler![app_version])
+        .manage(BackendState(Arc::clone(&runtime)))
+        .invoke_handler(tauri::generate_handler![
+            app_version,
+            backend_status,
+            retry_backend
+        ])
         .setup(|app| {
-            let manager = start_managed_backend(app).map_err(|err| {
-                eprintln!("GHOST backend startup failed: {err}");
-                std::io::Error::other(err.to_string())
-            })?;
-            eprintln!(
-                "GHOST backend ready (pid={:?}, instance_id={})",
-                manager.pid(),
-                manager.instance_id()
-            );
             let state = app.state::<BackendState>();
-            store_backend_manager(&state, manager);
+            // Start asynchronously so the window opens even if backend startup fails.
+            if let Err(err) = launch_async(&state.0, app.handle().clone(), true) {
+                eprintln!("GHOST backend initial launch error: {err}");
+            }
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -73,7 +77,10 @@ pub fn run() {
 
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
-            shutdown_managed_backend(handle);
+            if let Some(state) = handle.try_state::<BackendState>() {
+                let outcome = state.0.shutdown();
+                eprintln!("GHOST backend shutdown outcome: {outcome:?}");
+            }
         }
     });
 }
