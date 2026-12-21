@@ -36,6 +36,9 @@ dist/
 target/
 **/src-tauri/target/
 **/src-tauri/resources/*.exe
+apps/desktop/src-tauri/binaries/*
+!apps/desktop/src-tauri/binaries/.gitkeep
+apps/desktop/src-tauri/gen/schemas/
 *.msi
 *.exe
 *.dmg
@@ -43,6 +46,7 @@ target/
 
 # PyInstaller
 build/
+backend/*.spec
 *.spec.bak
 
 # Editors / OS

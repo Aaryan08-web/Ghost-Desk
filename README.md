@@ -27,7 +27,60 @@ Preserve the existing starter architecture:
 | Initial local model | Qwen 2.5 3B |
 | Cloud adapter | OpenAI-compatible provider interface |
 
-The developer's existing starter project is maintained separately in the local `GHOST_AI` working directory. Integrate it with this repository carefully; do not replace it with a new scaffold.
+## Current foundation
+
+Implemented in this starter baseline:
+
+- Tauri 2 Windows desktop shell and build configuration
+- Python/FastAPI backend launched by the desktop process in development (`127.0.0.1:8000`)
+- SQLite conversation persistence
+- Local Ollama and cloud OpenAI provider adapters
+- Desktop chat UI with local/cloud provider selector
+- Windows developer setup, run, and packaging scripts
+
+Not yet implemented or verified:
+
+- Wake-word listening, speech input/output (English and Hindi)
+- Gmail/Outlook OAuth integrations and news/research briefings
+- Autonomous/computer-control tools, permission gateway, approval UI, and audit logs
+- Persistent user-controlled memory, background scheduler, and optional Windows startup
+- Tested, signed Windows sidecar installer (the packaging path in `scripts/build.ps1` is scaffolded only and has not been validated on a clean Windows machine)
+
+## Developer setup (Windows 10/11)
+
+Prerequisites:
+
+- Python 3.11+ (current `scripts/install.ps1` creates `backend/.venv` using `py -3.13`)
+- Node.js LTS
+- Rust toolchain (`rustup`)
+- Microsoft C++ Build Tools / Windows SDK required by Tauri
+- Ollama (for local inference, installed separately)
+
+Clone, install dependencies, and run in development:
+
+```powershell
+git clone https://github.com/Aaryan08-web/Ghost-Desk.git
+cd Ghost-Desk
+.\scripts\install.ps1
+.\scripts\run.ps1
+```
+
+`.\scripts\run.ps1` runs `npm run desktop:dev` inside `apps/desktop`. In development, the Tauri shell starts the Python API on `127.0.0.1:8000` using `backend/.venv` (with a `py` launcher fallback).
+
+## Configure AI
+
+Copy `backend/.env.example` to `backend/.env` (created automatically by `scripts/install.ps1`) and adjust as needed:
+
+```env
+GHOST_DEFAULT_PROVIDER=local
+OPENAI_API_KEY=
+OPENAI_MODEL=gpt-4.1-mini
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_MODEL=qwen2.5:3b
+REQUEST_TIMEOUT_SECONDS=90
+```
+
+For local inference, pull a model suitable for your hardware (for example `qwen2.5:3b`). Check GPU and VRAM using `nvidia-smi` rather than assuming VRAM capacity. Never put secrets in frontend files or commit `.env`.
 
 ## 10 development milestones
 
@@ -70,7 +123,7 @@ The developer's existing starter project is maintained separately in the local `
 - Add user-configured workspace allowlists and safe, read-only file/repository inspection.
 - Generate proposed diffs and structured plans.
 - Gate edits, scripts, terminal commands, installations, and tests behind explicit approval.
-- **Exit criteria:** Inspect → propose diff → approve exact change → apply → test → audit works end-to-end.
+- **Exit criteria:** Inspect -> propose diff -> approve exact change -> apply -> test -> audit works end-to-end.
 
 ### M8 — Persistent Memory & Personalization
 - Add user-controlled facts/preferences, search, pin/edit/delete/disable, and consent controls.
