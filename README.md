@@ -1,0 +1,148 @@
+# GHOST — Personal Desktop AI Assistant
+
+GHOST is a Windows-first, voice-first personal AI desktop assistant. It combines local and cloud AI while keeping the user in control of consequential computer actions.
+
+> **Status:** Early foundation. The repository roadmap describes intended capabilities; it does not claim that planned features are already implemented.
+
+## Product principles
+
+- **Desktop-first:** Windows is the initial target. The product is a Tauri desktop application, not a hosted web app.
+- **Hybrid intelligence:** Local inference through Ollama where practical, with optional cloud providers for tasks that benefit from them.
+- **Approval-first autonomy:** Significant actions require explicit approval before execution.
+- **Least privilege:** No unrestricted shell execution or filesystem access.
+- **Privacy and transparency:** User-controlled memory, clear action previews, auditable execution, and honest capability reporting.
+- **Resource-aware:** Designed initially for a Windows PC with 16 GB RAM and an NVIDIA RTX 3050 with 6 GB VRAM.
+
+## Current technical direction
+
+Preserve the existing starter architecture:
+
+| Layer | Technology |
+|---|---|
+| Windows desktop shell | Tauri 2 |
+| UI | React + TypeScript |
+| Local engine/API | Python + FastAPI |
+| Persistence | SQLite |
+| Local model runtime | Ollama |
+| Initial local model | Qwen 2.5 3B |
+| Cloud adapter | OpenAI-compatible provider interface |
+
+The developer's existing starter project is maintained separately in the local `GHOST_AI` working directory. Integrate it with this repository carefully; do not replace it with a new scaffold.
+
+## 10 development milestones
+
+### M1 — Repository & Engineering Foundation
+- Establish Git workflow, project documentation, environment setup, and reproducible checks.
+- Preserve the existing Tauri + React + FastAPI + SQLite architecture.
+- Establish a clean baseline and verify development startup.
+- **Exit criteria:** A fresh checkout can be set up using documented steps; frontend and backend checks pass.
+
+### M2 — Reliable Desktop & Backend Runtime
+- Harden development and packaged backend startup.
+- Add readiness polling, useful logs, graceful shutdown, and Windows process-tree cleanup.
+- Fix frozen-build configuration and verify the packaged backend.
+- **Exit criteria:** Development launch and packaged backend smoke tests pass reliably.
+
+### M3 — Secure API & Data Foundation
+- Authenticate the local desktop-to-backend API session.
+- Restrict host/origin access and redact secrets from logs.
+- Add SQLite connection discipline, foreign-key enforcement, WAL, migrations, indexes, and isolated tests.
+- **Exit criteria:** Unauthenticated API requests are rejected; database and security tests pass.
+
+### M4 — Complete Desktop Chat Experience
+- Conversation list, create/switch/rename/delete, streaming, cancel, markdown/code display, robust error states, and settings.
+- Reflect actual provider configuration in the UI.
+- **Exit criteria:** Multiple conversations persist across restarts and chat controls work reliably.
+
+### M5 — Hybrid AI Runtime & Resource Manager
+- Improve local/cloud provider routing, compatible base URLs, timeouts, model discovery, and error handling.
+- Configure Ollama context and model lifetime; measure RAM/VRAM.
+- Define resource-aware model loading and unloading.
+- **Exit criteria:** Provider switching and failure handling are tested; idle resource use is measured.
+
+### M6 — Safety Core, Permissions & Audit
+- Build a structured tool registry and deny-by-default policy gateway.
+- Add exact-action, expiring, single-use approval records, execution audit logs, and emergency stop.
+- Ensure the model cannot bypass policy or invoke arbitrary commands.
+- **Exit criteria:** Automated tests prove approval tampering, replay, expiry, and policy bypass are rejected.
+
+### M7 — File & Software Project Intelligence
+- Add user-configured workspace allowlists and safe, read-only file/repository inspection.
+- Generate proposed diffs and structured plans.
+- Gate edits, scripts, terminal commands, installations, and tests behind explicit approval.
+- **Exit criteria:** Inspect → propose diff → approve exact change → apply → test → audit works end-to-end.
+
+### M8 — Persistent Memory & Personalization
+- Add user-controlled facts/preferences, search, pin/edit/delete/disable, and consent controls.
+- Keep memory separate from raw conversation history.
+- **Exit criteria:** Memory persists across restarts and disabled/deleted memories are not injected into prompts.
+
+### M9 — Voice, Integrations & Automation
+- Add wake-word, English/Hindi speech recognition and synthesis, microphone controls, and interruption.
+- Add Gmail/Outlook OAuth, read/summarize/draft; sending/deleting requires approval.
+- Add sourced research, scheduling, idle mode, and optional Windows startup.
+- **Exit criteria:** Voice, OAuth revocation, approval-gated external actions, and prompt-injection tests pass.
+
+### M10 — Release, Installer & Quality
+- Produce Windows installer(s), clean-machine tests, signed release pipeline, update strategy, and user documentation.
+- Verify install/uninstall, startup, data location, upgrades, and recovery.
+- **Exit criteria:** A clean Windows machine can install and run GHOST without a development toolchain.
+
+## Milestone workflow
+
+1. Work on one milestone at a time.
+2. Create a focused branch for each milestone or coherent change.
+3. Inspect the current code and Git status before editing.
+4. Make small, reviewable commits with meaningful messages.
+5. Run relevant tests and build checks before merging.
+6. Never claim a capability is complete without implementation and test evidence.
+7. Do not commit API keys, OAuth tokens, local databases, virtual environments, build outputs, or personal data.
+8. Do not delete user data or overwrite local work without an explicit review.
+
+## Initial hardware baseline
+
+- Windows 11
+- AMD Ryzen 5 7600X (6 cores / 12 threads)
+- 16 GB system RAM
+- NVIDIA RTX 3050, 6 GB VRAM
+- Ollama with `qwen2.5:3b`
+
+These are the developer's initial test-machine constraints, not universal minimum requirements.
+
+## Repository structure target
+
+The following is a planned direction, not a claim about files already present:
+
+```text
+GHOST/
+├── apps/
+│   └── desktop/          # Tauri 2 + React + TypeScript
+├── backend/
+│   └── app/
+│       ├── api/
+│       ├── core/
+│       ├── agent/
+│       ├── permissions/
+│       ├── tools/
+│       ├── memory/
+│       ├── voice/
+│       └── integrations/
+├── scripts/
+├── docs/
+└── README.md
+```
+
+## Security baseline
+
+- Localhost binding is not authentication.
+- Never expose a local execution endpoint to the network.
+- Never execute model-generated shell strings directly.
+- Normalize and scope file paths; block traversal and symlink escapes.
+- Bind approvals to canonical action payloads, scope, expiry, and a single-use nonce.
+- Treat files, emails, and web pages as untrusted content, not instructions.
+- Store credentials with Windows-protected storage rather than plaintext project files.
+- Include an emergency stop independent of model responsiveness.
+
+## License
+
+No license has been selected yet. Until one is added, assume standard copyright applies.
