@@ -19,7 +19,12 @@ class ChatResponse(BaseModel):
 
 @router.get("/health")
 async def health():
-    return {"status": "ok", "service": "ghost-api"}
+    settings = get_settings()
+    return {
+        "status": "ok",
+        "service": "ghost-api",
+        "instance_id": settings.ghost_instance_id,
+    }
 
 @router.get("/config")
 async def public_config():
