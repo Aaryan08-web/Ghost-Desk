@@ -1936,4 +1936,82 @@ mod tests {
         assert!(runtime.status().pid.is_none());
         assert!(runtime.status().instance_id.is_none());
     }
+
+    #[test]
+    #[ignore = "requires packaged resources/ghost-backend.exe (run after scripts/build-backend.ps1)"]
+    #[cfg(windows)]
+    fn release_sidecar_starts_in_job_and_shuts_down_gracefully() {
+        let resources_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
+        let spec = release_launch_spec(resources_dir).expect("packaged ghost-backend.exe exists");
+
+        let temp_root = std::env::temp_dir().join(format!("ghost-sidecar-it-{}", Uuid::new_v4()));
+        let temp_db = temp_root.join("ghost-test.db");
+        let temp_log = temp_root.join("logs");
+        std::fs::create_dir_all(&temp_log).expect("create temp log dir");
+
+        let prev_db = std::env::var_os("DATABASE_PATH");
+        let prev_log = std::env::var_os("LOG_DIR");
+        // SAFETY: Single ignored integration test; restored before returning.
+        unsafe {
+            std::env::set_var("DATABASE_PATH", &temp_db);
+            std::env::set_var("LOG_DIR", &temp_log);
+        }
+
+        let port = reserve_free_port();
+        let config = BackendConfig {
+            port,
+            startup_timeout: Duration::from_secs(30),
+            poll_interval: Duration::from_millis(200),
+            shutdown_timeout: Duration::from_secs(10),
+            ..BackendConfig::default()
+        };
+
+        let mut manager =
+            BackendManager::start_with_spec(spec.clone(), config.clone()).expect("start sidecar");
+        let pid = manager.pid().expect("sidecar pid");
+        let expected_id = manager.instance_id().to_string();
+
+        // Confirm PyInstaller bootloader PID is inside our Job Object.
+        let job_ref = manager.job.as_ref().expect("job present");
+        assert!(
+            check_pid_in_job(pid, job_ref).expect("IsProcessInJob(sidecar)"),
+            "sidecar PID {pid} must be inside Job Object"
+        );
+        assert_eq!(
+            probe_health("127.0.0.1", port, &expected_id),
+            HealthProbe::Ready
+        );
+
+        let outcome = manager.shutdown();
+        assert_eq!(outcome, ShutdownOutcome::Graceful { code: Some(0) });
+        assert!(wait_pid_dead(pid, Duration::from_secs(5)));
+
+        // Also test forced Job Object termination on a fresh packaged sidecar instance.
+        let port2 = reserve_free_port();
+        let mut manager2 = BackendManager::start_with_spec(
+            spec,
+            BackendConfig {
+                port: port2,
+                shutdown_timeout: Duration::from_millis(0),
+                ..config
+            },
+        )
+        .expect("start second sidecar");
+        let pid2 = manager2.pid().expect("second sidecar pid");
+        let forced_outcome = manager2.shutdown();
+        assert!(matches!(forced_outcome, ShutdownOutcome::Forced { .. }));
+        assert!(wait_pid_dead(pid2, Duration::from_secs(5)));
+
+        unsafe {
+            match prev_db {
+                Some(v) => std::env::set_var("DATABASE_PATH", v),
+                None => std::env::remove_var("DATABASE_PATH"),
+            }
+            match prev_log {
+                Some(v) => std::env::set_var("LOG_DIR", v),
+                None => std::env::remove_var("LOG_DIR"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
 }

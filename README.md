@@ -121,14 +121,43 @@ try {
 
 Expected result: exit code `0` with no errors or warnings (requires cached crates from prior setup/build; omit `--offline` if crates have not been downloaded yet). Development builds and `cargo check` use `apps/desktop/src-tauri/tauri.conf.json` and do **not** require `ghost-backend.exe`.
 
-## Release packaging configuration (not yet verified on a clean machine)
+## Release packaging & smoke testing (M2)
 
 Release-only bundling resources (`resources/ghost-backend.exe`) live in `apps/desktop/src-tauri/tauri.release.conf.json` rather than the base `tauri.conf.json`.
 
-- **Development (`.\scripts\run.ps1` / `cargo check`):** uses `apps/desktop/src-tauri/tauri.conf.json` only and launches the backend from `backend/.venv`. No PyInstaller executable is required.
-- **Release build (`.\scripts\build.ps1`):** runs `.\scripts\build-backend.ps1` to generate `apps/desktop/src-tauri/resources/ghost-backend.exe`, then runs `npx tauri build --config src-tauri/tauri.release.conf.json` to merge the release-only `bundle.resources` mapping.
+- **Development (`.\scripts\run.ps1` / `npm run desktop:dev`):** uses `apps/desktop/src-tauri/tauri.conf.json` only and launches `backend/run_server.py` from `backend/.venv`. No PyInstaller executable is required.
+- **Backend status & recovery:** the desktop UI polls Tauri's `backend_status` command (`starting`, `ready`, `failed`, `stopping`, `stopped`), disables chat while disconnected, detects unexpected backend exits, and offers a **Retry connection** button (`retry_backend`).
+- **Frozen persistent paths:** packaged builds store `.env`, `data\ghost.db`, and `logs\backend.log` under `%LOCALAPPDATA%\GHOST\` (never inside PyInstaller's `_MEI*` temp directory).
+- **Build packaged backend only:**
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-backend.ps1
+  ```
+  Uses pinned `backend/requirements-build.txt` (`pyinstaller==6.22.3`) and `backend/ghost-backend.spec` (`run_server.py`, `console=True` so piped stdin shutdown works while the Rust launcher passes `CREATE_NO_WINDOW`).
+- **Run packaged backend smoke tests:**
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-backend-package.ps1
+  ```
+  Tests the actual `ghost-backend.exe` under a temporary `LOCALAPPDATA` (identity check, frozen paths, stdin `shutdown`, stdin EOF, and port conflict).
+- **Run Rust release-launcher integration test** (after `build-backend.ps1`):
+  ```powershell
+  Push-Location apps/desktop/src-tauri
+  try {
+      cargo test --offline -- --ignored --nocapture
+  } finally {
+      Pop-Location
+  }
+  ```
+- **Build Tauri release bundles (NSIS + MSI):**
+  ```powershell
+  Push-Location apps/desktop
+  try {
+      npm run desktop:build:release
+  } finally {
+      Pop-Location
+  }
+  ```
 
-`ghost-backend.exe` is gitignored and must never be committed. Full release packaging and clean-machine installer testing remain scheduled for later milestones.
+`ghost-backend.exe` and installer artifacts are gitignored and must never be committed. Clean-machine testing on a separate Windows host and code signing remain scheduled for M10.
 
 ## Configure AI
 

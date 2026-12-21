@@ -1,0 +1,2 @@
+# Build-only dependencies for packaging the GHOST backend executable.
+pyinstaller==6.22.3

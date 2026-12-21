@@ -31,6 +31,9 @@
       "nsis",
       "msi"
     ],
+    "icon": [
+      "icons/icon.ico"
+    ],
     "shortDescription": "Private, permission-aware desktop AI assistant",
     "category": "Productivity"
   }

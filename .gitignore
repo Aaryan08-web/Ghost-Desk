@@ -48,6 +48,7 @@ apps/desktop/src-tauri/gen/schemas/
 # PyInstaller
 build/
 backend/*.spec
+!backend/ghost-backend.spec
 *.spec.bak
 
 # Editors / OS

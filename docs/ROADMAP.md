@@ -7,7 +7,7 @@ This plan is the execution checklist for the repository README. Milestones are s
 | # | Milestone | Status |
 |---|---|---|
 | 1 | Repository & Engineering Foundation | Complete |
-| 2 | Reliable Desktop & Backend Runtime | Planned |
+| 2 | Reliable Desktop & Backend Runtime | Complete |
 | 3 | Secure API & Data Foundation | Planned |
 | 4 | Complete Desktop Chat Experience | Planned |
 | 5 | Hybrid AI Runtime & Resource Manager | Planned |
@@ -40,12 +40,27 @@ Completed and merged to `main`.
 
 Known non-blocking item: pytest currently emits a Starlette TestClient deprecation warning related to httpx/httpx2. Full packaged release and clean-machine installer testing remain future release work; M1 verification covered the development desktop launch.
 
-## Next work item: M2 — Reliable Desktop & Backend Runtime
+## Completed milestone: M2 — Reliable Desktop & Backend Runtime
 
-- Harden development and packaged backend startup.
-- Add readiness polling, useful logs, graceful shutdown, and Windows process-tree cleanup.
-- Fix frozen-build configuration and verify the packaged backend.
-- **Exit criteria:** Development launch and packaged backend smoke tests pass reliably.
+Completed on `main`.
+
+- Added canonical backend entrypoint (`backend/run_server.py`) with CLI flags (`--host`, `--port`, `--log-dir`, `--shutdown-on-stdin`), direct FastAPI `app` import, disabled access logs, and bind-error exit handling.
+- Added pure dev/frozen runtime path resolution (`backend/app/core/config.py`) placing frozen persistent config, SQLite DB, and logs under `%LOCALAPPDATA%\GHOST\`, never PyInstaller's `_MEI*` directory.
+- Added UTF-8 rotating file logging (`5 MB × 3` backups) with secret redaction across messages and tracebacks (`backend/app/core/logging.py`), isolated pytest `LOG_DIR` in `conftest.py`, and kept runner/lifespan log configuration consistent.
+- Added per-launch `GHOST_INSTANCE_ID` identity reporting to `GET /api/health`.
+- Replaced fixed startup sleep and direct child killing with `BackendManager` / `BackendRuntime` (`apps/desktop/src-tauri/src/backend.rs`): atomic creation-time Windows Job Object assignment (`CreateProcessW` + `STARTUPINFOEXW` + `PROC_THREAD_ATTRIBUTE_JOB_LIST` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` + `CREATE_NO_WINDOW`), identity-verified readiness polling, cancellable async startup, graceful stdin shutdown with bounded timeout and Job Object escalation.
+- Added Tauri commands `backend_status` and `retry_backend`, plus live status polling, disabled composer while disconnected, unexpected-exit detection, and Retry connection button in `apps/desktop/src/App.tsx`.
+- Fixed frozen backend packaging (`backend/ghost-backend.spec`, `backend/requirements-build.txt`, `scripts/build-backend.ps1`, `scripts/build.ps1`, `scripts/test-backend-package.ps1`, `apps/desktop/package.json` `desktop:build:release`) keeping `console=True` for working stdin shutdown while launching with `CREATE_NO_WINDOW` (zero visible console window).
+- Fixed WiX MSI bundling (`"icon": ["icons/icon.ico"]` in `tauri.conf.json`), built NSIS + MSI installers, and verified the real release `ghost-desktop.exe` and `ghost-backend.exe` end-to-end with temp `LOCALAPPDATA`.
+
+Remaining limitations (outside M2): clean-machine installer testing on a separate Windows host and code signing remain M10 work; local API Bearer authentication and SQLite WAL/FK/migrations remain M3 work; `StarletteDeprecationWarning` for `httpx`/`httpx2` remains non-blocking.
+
+## Next work item: M3 — Secure API & Data Foundation
+
+- Authenticate the local desktop-to-backend API session.
+- Restrict host/origin access and redact secrets from logs.
+- Add SQLite connection discipline, foreign-key enforcement, WAL, migrations, indexes, and isolated tests.
+- **Exit criteria:** Unauthenticated API requests are rejected; database and security tests pass.
 
 ## Remaining milestones
 
