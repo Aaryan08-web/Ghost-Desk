@@ -49,7 +49,6 @@ async def chat(request: ChatRequest):
                    (conversation_id, request.message))
         db.commit()
 
-    
     settings = get_settings()
     selected_provider = (
         request.provider or settings.ghost_default_provider
@@ -120,7 +119,7 @@ not your identity.
             messages,
             selected_provider
         )
-        
+
     except ProviderError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -132,8 +131,8 @@ not your identity.
         db.commit()
 
     return ChatResponse(
-        conversation_id=conversation_id, 
-        response=answer, 
+        conversation_id=conversation_id,
+        response=answer,
         provider=provider
     )
 
