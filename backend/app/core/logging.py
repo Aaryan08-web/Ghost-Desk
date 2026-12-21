@@ -25,9 +25,12 @@ _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     # Standalone Bearer tokens
     (re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]{6,}"), rf"\1{REDACTED}"),
-    # Explicit OPENAI_API_KEY env-style assignment
+    # Explicit OPENAI_API_KEY and GHOST_API_TOKEN env-style assignments
     (
-        re.compile(r"(?i)(\bOPENAI_API_KEY\b\s*[:=]\s*)['\"]?[^\s'\",;}\]]*['\"]?"),
+        re.compile(
+            r"(?i)(\b(?:OPENAI_API_KEY|GHOST_API_TOKEN)\b\s*[:=]\s*)"
+            r"['\"]?[^\s'\",;}\]]*['\"]?"
+        ),
         rf"\1{REDACTED}",
     ),
     # Common secret keys in key=value, key: value, or JSON "key": "value" form

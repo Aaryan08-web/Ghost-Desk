@@ -159,6 +159,16 @@ Release-only bundling resources (`resources/ghost-backend.exe`) live in `apps/de
 
 `ghost-backend.exe` and installer artifacts are gitignored and must never be committed. Clean-machine testing on a separate Windows host and code signing remain scheduled for M10.
 
+## Local API authentication (M3.1)
+
+Every `/api/*` endpoint — including `/api/health` — requires a per-launch `Authorization: Bearer <token>` header validated in constant time (`secrets.compare_digest`):
+
+- The Rust `BackendManager` generates a fresh 32-byte CSPRNG token on every launch and retry and passes it to the backend via the `GHOST_API_TOKEN` environment variable (never CLI args, files, `backend_status`, or logs).
+- `backend/run_server.py` fails closed (exit code `2`) when `GHOST_API_TOKEN` is missing or blank.
+- The Tauri app retrieves `{ instance_id, api_token }` in memory via the `backend_api_session` command only while the backend is `ready`, binds the token to the active `instance_id`, and clears it on disconnect, retry, or unmount.
+- `TrustedHostMiddleware` restricts `Host` headers to `127.0.0.1` and `localhost`, and the auth middleware rejects non-preflight browser requests from disallowed `Origin` values with HTTP `403`. CORS preflight `OPTIONS` requests remain supported for configured origins and permit the `Authorization` header.
+- **Browser-only development:** production builds never embed a token. If running the React UI outside Tauri against a local backend during development, configure a temporary `VITE_DEV_API_TOKEN` in your shell matching the backend's `GHOST_API_TOKEN`.
+
 ## Configure AI
 
 Copy `backend/.env.example` to `backend/.env` (created automatically by `scripts/install.ps1`) and adjust as needed:

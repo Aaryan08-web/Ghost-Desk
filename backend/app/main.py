@@ -4,10 +4,12 @@ import sys
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from app.api.routes import router
 from app.core.config import get_settings
 from app.core.database import initialize_database
 from app.core.logging import configure_logging, get_logger
+from app.core.security import LocalApiAuthMiddleware
 
 settings = get_settings()
 logger = get_logger("main")
@@ -35,8 +37,9 @@ async def lifespan(app: FastAPI):
         raise
 
     logger.info(
-        "backend_ready instance_id_set=%s",
+        "backend_ready instance_id_set=%s auth_configured=%s",
         bool(current_settings.ghost_instance_id),
+        bool(current_settings.ghost_api_token),
     )
     try:
         yield
@@ -58,11 +61,17 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
     return JSONResponse(status_code=500, content={"detail": "Internal server error."})
 
 
+# Starlette applies middleware outside-in (last added runs first):
+#   1. TrustedHostMiddleware rejects unexpected Host headers before CORS/auth.
+#   2. CORSMiddleware handles OPTIONS preflight and enforces allowed origins.
+#   3. LocalApiAuthMiddleware requires Bearer auth (+ allowed Origin if sent) for /api/*.
+app.add_middleware(LocalApiAuthMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "Authorization"],
 )
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
 app.include_router(router, prefix="/api")

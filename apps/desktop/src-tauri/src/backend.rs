@@ -79,8 +79,17 @@ struct SpawnRequest {
 }
 
 impl SpawnRequest {
-    fn from_launch_spec(spec: &LaunchSpec, config: &BackendConfig, instance_id: &str) -> Self {
+    fn from_launch_spec(
+        spec: &LaunchSpec,
+        config: &BackendConfig,
+        instance_id: &str,
+        api_token: &str,
+    ) -> Self {
         let port_str = config.port.to_string();
+        let env_overrides = vec![
+            ("GHOST_INSTANCE_ID".to_string(), instance_id.to_string()),
+            ("GHOST_API_TOKEN".to_string(), api_token.to_string()),
+        ];
         match spec {
             LaunchSpec::PythonRunner {
                 python_exe,
@@ -97,10 +106,9 @@ impl SpawnRequest {
                     "--shutdown-on-stdin".to_string(),
                 ],
                 working_dir: Some(working_dir.clone()),
-                env_overrides: vec![("GHOST_INSTANCE_ID".to_string(), instance_id.to_string())],
+                env_overrides,
             },
             LaunchSpec::Sidecar { executable } => Self {
-                // Release sidecar invocation will be aligned with run_server.py CLI flags in M2.4.
                 program: executable.clone(),
                 args: vec![
                     "--host".to_string(),
@@ -110,10 +118,23 @@ impl SpawnRequest {
                     "--shutdown-on-stdin".to_string(),
                 ],
                 working_dir: None,
-                env_overrides: vec![("GHOST_INSTANCE_ID".to_string(), instance_id.to_string())],
+                env_overrides,
             },
         }
     }
+}
+
+/// Generate a 256-bit (32-byte) CSPRNG bearer token encoded as lowercase hex.
+pub fn generate_api_token() -> Result<String, BackendError> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| BackendError::SpawnFailed(format!("CSPRNG token generation failed: {e}")))?;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,6 +248,22 @@ pub struct BackendStatus {
     pub instance_id: Option<String>,
     pub attempt: u64,
     pub retry_allowed: bool,
+}
+
+/// Active in-memory API session returned exclusively via `backend_api_session` when ready.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct BackendApiSession {
+    pub instance_id: String,
+    pub api_token: String,
+}
+
+impl fmt::Debug for BackendApiSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackendApiSession")
+            .field("instance_id", &self.instance_id)
+            .field("api_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 struct RuntimeInner {
@@ -346,6 +383,25 @@ impl BackendRuntime {
             let _ = manager.shutdown();
         }
         exited_manager.1
+    }
+
+    /// Return the active instance ID and bearer token only when the backend is ready.
+    pub fn api_session(&self) -> Result<BackendApiSession, String> {
+        let current = self.status();
+        if current.state != LifecycleState::Ready {
+            return Err("GHOST backend is not ready.".to_string());
+        }
+        let inner = self.lock_inner();
+        if inner.shutdown_requested || inner.state != LifecycleState::Ready {
+            return Err("GHOST backend is not ready.".to_string());
+        }
+        let Some(manager) = inner.manager.as_ref() else {
+            return Err("GHOST backend session is unavailable.".to_string());
+        };
+        Ok(BackendApiSession {
+            instance_id: manager.instance_id().to_string(),
+            api_token: manager.api_token().to_string(),
+        })
     }
 
     pub fn begin_start(&self, allow_initial: bool) -> Result<u64, String> {
@@ -588,7 +644,7 @@ fn check_port_available(host: &str, port: u16) -> Result<(), BackendError> {
     Ok(())
 }
 
-fn parse_health_http_response(raw: &str) -> Result<(u16, HealthPayload), String> {
+fn parse_health_http_response(raw: &str) -> Result<(u16, &str), String> {
     let (headers, body) = raw
         .split_once("\r\n\r\n")
         .or_else(|| raw.split_once("\n\n"))
@@ -603,19 +659,21 @@ fn parse_health_http_response(raw: &str) -> Result<(u16, HealthPayload), String>
         .ok_or_else(|| "malformed HTTP status line".to_string())?
         .parse()
         .map_err(|_| "invalid HTTP status code".to_string())?;
-    let payload: HealthPayload =
-        serde_json::from_str(body.trim()).map_err(|e| format!("invalid health JSON: {e}"))?;
-    Ok((code, payload))
+    Ok((code, body.trim()))
 }
 
 fn evaluate_health_response(raw: &str, expected_instance_id: &str) -> HealthProbe {
-    let (code, payload) = match parse_health_http_response(raw) {
+    let (code, body) = match parse_health_http_response(raw) {
         Ok(parsed) => parsed,
         Err(reason) => return HealthProbe::InvalidResponse(reason),
     };
     if code != 200 {
         return HealthProbe::InvalidResponse(format!("HTTP {code}"));
     }
+    let payload: HealthPayload = match serde_json::from_str(body) {
+        Ok(payload) => payload,
+        Err(e) => return HealthProbe::InvalidResponse(format!("invalid health JSON: {e}")),
+    };
     if payload.status != "ok" || payload.service != "ghost-api" {
         return HealthProbe::Mismatch {
             actual: payload.instance_id,
@@ -629,7 +687,7 @@ fn evaluate_health_response(raw: &str, expected_instance_id: &str) -> HealthProb
     }
 }
 
-fn probe_health(host: &str, port: u16, expected_instance_id: &str) -> HealthProbe {
+fn probe_health(host: &str, port: u16, expected_instance_id: &str, api_token: &str) -> HealthProbe {
     let addr = match resolve_socket_addr(host, port) {
         Ok(a) => a,
         Err(reason) => return HealthProbe::Unreachable(reason),
@@ -641,8 +699,9 @@ fn probe_health(host: &str, port: u16, expected_instance_id: &str) -> HealthProb
     let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
 
-    let request =
-        format!("GET /api/health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+    let request = format!(
+        "GET /api/health HTTP/1.1\r\nHost: {host}:{port}\r\nAuthorization: Bearer {api_token}\r\nConnection: close\r\n\r\n"
+    );
     if let Err(e) = stream.write_all(request.as_bytes()) {
         return HealthProbe::Unreachable(e.to_string());
     }
@@ -1208,8 +1267,20 @@ pub struct BackendManager {
     stdin: Option<File>,
     job: Option<JobObject>,
     instance_id: String,
+    api_token: String,
     config: BackendConfig,
     shutdown_completed: bool,
+}
+
+impl fmt::Debug for BackendManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackendManager")
+            .field("instance_id", &self.instance_id)
+            .field("api_token", &"[REDACTED]")
+            .field("port", &self.config.port)
+            .field("shutdown_completed", &self.shutdown_completed)
+            .finish()
+    }
 }
 
 impl BackendManager {
@@ -1252,7 +1323,8 @@ impl BackendManager {
         let job = job_creator().map_err(BackendError::JobObjectFailed)?;
 
         let instance_id = Uuid::new_v4().to_string();
-        let request = SpawnRequest::from_launch_spec(&spec, &config, &instance_id);
+        let api_token = generate_api_token()?;
+        let request = SpawnRequest::from_launch_spec(&spec, &config, &instance_id, &api_token);
         let (process, stdin) = spawner(&request, &job).map_err(BackendError::SpawnFailed)?;
 
         let mut manager = Self {
@@ -1260,6 +1332,7 @@ impl BackendManager {
             stdin: Some(stdin),
             job: Some(job),
             instance_id,
+            api_token,
             config,
             shutdown_completed: false,
         };
@@ -1274,6 +1347,10 @@ impl BackendManager {
 
     pub fn instance_id(&self) -> &str {
         &self.instance_id
+    }
+
+    pub fn api_token(&self) -> &str {
+        &self.api_token
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -1315,7 +1392,12 @@ impl BackendManager {
                 }
             }
 
-            match probe_health(&self.config.host, self.config.port, &self.instance_id) {
+            match probe_health(
+                &self.config.host,
+                self.config.port,
+                &self.instance_id,
+                &self.api_token,
+            ) {
                 HealthProbe::Ready => return Ok(()),
                 HealthProbe::Mismatch { actual } => {
                     return Err(BackendError::InstanceMismatch {
@@ -1605,7 +1687,7 @@ mod tests {
             }
         });
 
-        let probe = probe_health("127.0.0.1", port, "expected-id");
+        let probe = probe_health("127.0.0.1", port, "expected-id", "test-token");
         server.join().expect("join mock");
         assert_eq!(
             probe,
@@ -1626,6 +1708,7 @@ mod tests {
             stdin: Some(stdin),
             job: Some(job),
             instance_id,
+            api_token: "test-token".to_string(),
             config: BackendConfig {
                 port,
                 startup_timeout: Duration::from_secs(10),
@@ -1814,6 +1897,7 @@ mod tests {
             stdin: Some(stdin),
             job: Some(job),
             instance_id,
+            api_token: "test-token".to_string(),
             config: BackendConfig {
                 port,
                 shutdown_timeout: Duration::from_millis(300),
@@ -1849,6 +1933,25 @@ mod tests {
         assert_eq!(value["instance_id"], "abc-123");
         assert_eq!(value["attempt"], 1);
         assert_eq!(value["retry_allowed"], false);
+        assert!(value.get("api_token").is_none());
+    }
+
+    #[test]
+    fn api_token_generation_is_unique_and_debug_is_redacted() {
+        let token1 = generate_api_token().expect("token1");
+        let token2 = generate_api_token().expect("token2");
+        assert_eq!(token1.len(), 64);
+        assert_eq!(token2.len(), 64);
+        assert_ne!(token1, token2);
+        assert!(token1.chars().all(|c| c.is_ascii_hexdigit()));
+
+        let session = BackendApiSession {
+            instance_id: "inst-1".to_string(),
+            api_token: token1.clone(),
+        };
+        let debug_str = format!("{session:?}");
+        assert!(!debug_str.contains(&token1));
+        assert!(debug_str.contains("[REDACTED]"));
     }
 
     #[test]
@@ -1889,6 +1992,7 @@ mod tests {
             stdin: Some(stdin),
             job: Some(job),
             instance_id: Uuid::new_v4().to_string(),
+            api_token: "test-token".to_string(),
             config: BackendConfig {
                 shutdown_timeout: Duration::from_millis(200),
                 ..BackendConfig::default()
@@ -1904,6 +2008,7 @@ mod tests {
         assert!(status.retry_allowed);
         assert!(status.pid.is_none());
         assert!(status.message.contains("exited unexpectedly"));
+        assert!(runtime.api_session().is_err());
     }
 
     #[test]
@@ -1912,6 +2017,7 @@ mod tests {
         let attempt = runtime.begin_start(true).expect("start");
         let _ = runtime.shutdown();
         assert_eq!(runtime.status().state, LifecycleState::Stopped);
+        assert!(runtime.api_session().is_err());
 
         let (job, process, stdin) =
             spawn_inline_python_in_job("import time; time.sleep(60)", &Uuid::new_v4().to_string());
@@ -1921,6 +2027,7 @@ mod tests {
             stdin: Some(stdin),
             job: Some(job),
             instance_id: Uuid::new_v4().to_string(),
+            api_token: "test-token".to_string(),
             config: BackendConfig {
                 shutdown_timeout: Duration::from_millis(250),
                 ..BackendConfig::default()
@@ -1970,6 +2077,7 @@ mod tests {
             BackendManager::start_with_spec(spec.clone(), config.clone()).expect("start sidecar");
         let pid = manager.pid().expect("sidecar pid");
         let expected_id = manager.instance_id().to_string();
+        let expected_token = manager.api_token().to_string();
 
         // Confirm PyInstaller bootloader PID is inside our Job Object.
         let job_ref = manager.job.as_ref().expect("job present");
@@ -1977,8 +2085,13 @@ mod tests {
             check_pid_in_job(pid, job_ref).expect("IsProcessInJob(sidecar)"),
             "sidecar PID {pid} must be inside Job Object"
         );
+        // Wrong token must be rejected (HTTP 401), correct token must succeed.
+        assert!(matches!(
+            probe_health("127.0.0.1", port, &expected_id, "wrong-token"),
+            HealthProbe::InvalidResponse(ref msg) if msg == "HTTP 401"
+        ));
         assert_eq!(
-            probe_health("127.0.0.1", port, &expected_id),
+            probe_health("127.0.0.1", port, &expected_id, &expected_token),
             HealthProbe::Ready
         );
 
@@ -1986,7 +2099,7 @@ mod tests {
         assert_eq!(outcome, ShutdownOutcome::Graceful { code: Some(0) });
         assert!(wait_pid_dead(pid, Duration::from_secs(5)));
 
-        // Also test forced Job Object termination on a fresh packaged sidecar instance.
+        // Second sidecar launch must rotate to a brand-new token and support forced termination.
         let port2 = reserve_free_port();
         let mut manager2 = BackendManager::start_with_spec(
             spec,
@@ -1997,6 +2110,7 @@ mod tests {
             },
         )
         .expect("start second sidecar");
+        assert_ne!(manager2.api_token(), expected_token);
         let pid2 = manager2.pid().expect("second sidecar pid");
         let forced_outcome = manager2.shutdown();
         assert!(matches!(forced_outcome, ShutdownOutcome::Forced { .. }));

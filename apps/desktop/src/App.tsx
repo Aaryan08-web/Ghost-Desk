@@ -3,6 +3,8 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { Activity, AudioWaveform, BrainCircuit, Cpu, Globe2, MessageSquare, Mic, RefreshCw, Send, Settings2, ShieldCheck, Sparkles } from 'lucide-react'
 
 const API = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000/api'
+// Dev-only browser fallback token. Statically eliminated in production builds.
+const DEV_BROWSER_TOKEN = import.meta.env.DEV ? (import.meta.env.VITE_DEV_API_TOKEN as string | undefined) : undefined
 const POLL_INTERVAL_MS = 850
 const CONFIG_RETRY_DELAYS_MS = [500, 1000, 2000]
 
@@ -17,6 +19,10 @@ type BackendStatus = {
   attempt: number
   retry_allowed: boolean
 }
+type ApiSession = {
+  instance_id: string
+  api_token: string
+}
 
 const STATE_LABELS: Record<LifecycleState, string> = {
   starting: 'Connecting to GHOST Engine…',
@@ -24,6 +30,12 @@ const STATE_LABELS: Record<LifecycleState, string> = {
   failed: 'Backend unavailable',
   stopping: 'Shutting down…',
   stopped: 'Backend stopped',
+}
+
+function apiFetch(path: string, token: string, init?: RequestInit): Promise<Response> {
+  const headers = new Headers(init?.headers)
+  headers.set('Authorization', `Bearer ${token}`)
+  return fetch(`${API}${path}`, { ...init, headers })
 }
 
 export default function App() {
@@ -44,11 +56,18 @@ export default function App() {
   const [modelInfo, setModelInfo] = useState('Loading model configuration')
   const [retrying, setRetrying] = useState(false)
   const [configReloadToken, setConfigReloadToken] = useState(0)
+  const [sessionInstanceId, setSessionInstanceId] = useState<string | null>(null)
 
   const mountedRef = useRef(true)
+  const apiSessionRef = useRef<ApiSession | null>(null)
   const configRunIdRef = useRef(0)
   const configAbortRef = useRef<AbortController | null>(null)
   const configTimerRef = useRef<number | null>(null)
+
+  const clearApiSession = useCallback(() => {
+    apiSessionRef.current = null
+    setSessionInstanceId(null)
+  }, [])
 
   const cancelPendingConfig = useCallback(() => {
     configRunIdRef.current += 1
@@ -74,6 +93,9 @@ export default function App() {
           const next = await invoke<BackendStatus>('backend_status')
           if (!mountedRef.current) return
           setBackend(prev => {
+            if (prev.instance_id !== next.instance_id || next.state !== 'ready') {
+              clearApiSession()
+            }
             if (
               prev.state === next.state
               && prev.message === next.message
@@ -95,6 +117,7 @@ export default function App() {
           }
         } catch {
           if (!mountedRef.current) return
+          clearApiSession()
           setConfigState('loading')
           setModelInfo('Backend unavailable')
           setBackend(prev => ({
@@ -107,10 +130,25 @@ export default function App() {
         return
       }
 
-      // Browser-only development fallback: do not invoke Tauri commands outside Tauri.
+      // Browser-only development fallback: requires an explicit dev token; never bypasses auth.
+      if (!DEV_BROWSER_TOKEN) {
+        clearApiSession()
+        setConfigState('loading')
+        setModelInfo('Browser development token not configured')
+        setBackend({
+          state: 'failed',
+          message: 'Run inside Tauri desktop app, or configure VITE_DEV_API_TOKEN for dev browser testing.',
+          pid: null,
+          instance_id: null,
+          attempt: 1,
+          retry_allowed: false,
+        })
+        return
+      }
+
       try {
-        const res = await fetch(`${API}/health`, { signal: abortController.signal })
-        if (!res.ok) throw new Error('Unhealthy')
+        const res = await apiFetch('/health', DEV_BROWSER_TOKEN, { signal: abortController.signal })
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const data = await res.json()
         if (!mountedRef.current) return
         const nextInstanceId = typeof data.instance_id === 'string' && data.instance_id.length > 0
@@ -120,6 +158,7 @@ export default function App() {
           if (prev.state === 'ready' && prev.instance_id === nextInstanceId) {
             return prev
           }
+          clearApiSession()
           return {
             state: 'ready',
             message: 'GHOST backend connected',
@@ -132,11 +171,12 @@ export default function App() {
       } catch (error) {
         if (error instanceof DOMException && error.name === 'AbortError') return
         if (!mountedRef.current) return
+        clearApiSession()
         setConfigState('loading')
         setModelInfo('Backend unavailable')
         setBackend({
           state: 'failed',
-          message: 'Could not reach GHOST backend on 127.0.0.1:8000.',
+          message: 'Could not reach authenticated GHOST backend on 127.0.0.1:8000.',
           pid: null,
           instance_id: null,
           attempt: 1,
@@ -152,19 +192,42 @@ export default function App() {
       abortController.abort()
       window.clearInterval(timer)
       cancelPendingConfig()
+      clearApiSession()
     }
-  }, [cancelPendingConfig])
+  }, [cancelPendingConfig, clearApiSession])
 
   useEffect(() => {
     // Cancel any in-flight request or scheduled retry whenever backend state/instance changes
     // or the user explicitly retries configuration.
     cancelPendingConfig()
+    clearApiSession()
     if (backend.state !== 'ready') return
 
     const runId = configRunIdRef.current
     const targetInstanceId = backend.instance_id
+    const inTauri = isTauri()
     setConfigState('loading')
     setModelInfo('Loading model configuration')
+
+    const resolveSession = async (): Promise<ApiSession> => {
+      if (inTauri) {
+        const session = await invoke<ApiSession>('backend_api_session')
+        if (!session || typeof session.api_token !== 'string' || !session.api_token) {
+          throw new Error('Backend API session unavailable')
+        }
+        if (targetInstanceId && session.instance_id !== targetInstanceId) {
+          throw new Error('Backend instance mismatch while retrieving session')
+        }
+        return session
+      }
+      if (!DEV_BROWSER_TOKEN) {
+        throw new Error('Browser development token not configured')
+      }
+      return {
+        instance_id: targetInstanceId ?? 'browser-dev',
+        api_token: DEV_BROWSER_TOKEN,
+      }
+    }
 
     const attemptLoad = async (retryIndex: number) => {
       if (!mountedRef.current || configRunIdRef.current !== runId) return
@@ -172,7 +235,10 @@ export default function App() {
       configAbortRef.current = controller
 
       try {
-        const response = await fetch(`${API}/config`, { signal: controller.signal })
+        const session = await resolveSession()
+        if (!mountedRef.current || configRunIdRef.current !== runId) return
+
+        const response = await apiFetch('/config', session.api_token, { signal: controller.signal })
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
         const c = await response.json()
         if (!mountedRef.current || configRunIdRef.current !== runId) return
@@ -180,12 +246,15 @@ export default function App() {
         if (!c || typeof c.local_model !== 'string') {
           throw new Error('Malformed configuration response')
         }
+        apiSessionRef.current = session
+        setSessionInstanceId(session.instance_id)
         setModelInfo(`Local: ${c.local_model} · Cloud: ${c.cloud_configured ? c.cloud_model : 'not configured'}`)
         setConfigState('ready')
       } catch (error) {
         if (error instanceof DOMException && error.name === 'AbortError') return
         if (!mountedRef.current || configRunIdRef.current !== runId) return
         if (configAbortRef.current === controller) configAbortRef.current = null
+        clearApiSession()
 
         if (retryIndex < CONFIG_RETRY_DELAYS_MS.length) {
           const delayMs = CONFIG_RETRY_DELAYS_MS[retryIndex]
@@ -196,7 +265,6 @@ export default function App() {
           return
         }
 
-        // Only mark failed if this run still owns the active backend instance.
         if (targetInstanceId === backend.instance_id) {
           setModelInfo('Model configuration unavailable')
           setConfigState('failed')
@@ -208,12 +276,14 @@ export default function App() {
 
     return () => {
       cancelPendingConfig()
+      clearApiSession()
     }
-  }, [backend.state, backend.instance_id, configReloadToken, cancelPendingConfig])
+  }, [backend.state, backend.instance_id, configReloadToken, cancelPendingConfig, clearApiSession])
 
   async function retryConnection() {
     if (!isTauri() || retrying || !backend.retry_allowed) return
     cancelPendingConfig()
+    clearApiSession()
     setRetrying(true)
     try {
       const next = await invoke<BackendStatus>('retry_backend')
@@ -238,17 +308,24 @@ export default function App() {
 
   function retryConfiguration() {
     if (backend.state !== 'ready' || configState !== 'failed') return
-    // Retry /api/config only; do not restart an already healthy backend.
+    // Retry session + /api/config only; do not restart an already healthy backend.
     setConfigReloadToken(token => token + 1)
   }
 
-  const chatEnabled = backend.state === 'ready' && configState === 'ready'
+  const activeSession = apiSessionRef.current
+  const sessionValid =
+    activeSession !== null
+    && sessionInstanceId !== null
+    && activeSession.instance_id === sessionInstanceId
+    && (!backend.instance_id || activeSession.instance_id === backend.instance_id)
+
+  const chatEnabled = backend.state === 'ready' && configState === 'ready' && sessionValid
   const showConfigBanner = backend.state === 'ready' && configState !== 'ready'
   const showBackendBanner = backend.state !== 'ready'
 
   const statusLabel = backend.state !== 'ready'
     ? STATE_LABELS[backend.state]
-    : configState === 'ready'
+    : configState === 'ready' && sessionValid
       ? STATE_LABELS.ready
       : configState === 'failed'
         ? 'Configuration unavailable'
@@ -256,7 +333,7 @@ export default function App() {
 
   const statusClass = backend.state !== 'ready'
     ? backend.state
-    : configState === 'ready'
+    : configState === 'ready' && sessionValid
       ? 'ready'
       : configState === 'failed'
         ? 'failed'
@@ -264,12 +341,17 @@ export default function App() {
 
   async function send() {
     const value = text.trim()
-    if (!value || busy || !chatEnabled) return
+    const session = apiSessionRef.current
+    if (!value || busy || !chatEnabled || !session) return
+    if (backend.instance_id && session.instance_id !== backend.instance_id) return
     setMessages(old => [...old, { role: 'user', content: value }])
     setText(''); setBusy(true)
     try {
-      const response = await fetch(`${API}/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: value, conversation_id: conversationId, provider }) })
+      const response = await apiFetch('/chat', session.api_token, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: value, conversation_id: conversationId, provider }),
+      })
       const data = await response.json()
       if (!response.ok) throw new Error(data.detail || 'Request failed')
       setConversationId(data.conversation_id)

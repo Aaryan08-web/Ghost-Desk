@@ -140,6 +140,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     logger = get_logger("runner")
 
+    # Fail closed: refuse to start the local API server without a per-launch API token.
+    if not settings.ghost_api_token:
+        logger.error("api_token_missing")
+        _write_stderr(
+            "GHOST backend requires a non-empty GHOST_API_TOKEN environment variable."
+        )
+        return 2
+
     stdin_stream: TextIO | None = None
     if args.shutdown_on_stdin:
         try:

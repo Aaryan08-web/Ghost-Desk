@@ -2,7 +2,7 @@ mod backend;
 
 use std::sync::Arc;
 
-use backend::{BackendConfig, BackendManager, BackendRuntime, BackendStatus};
+use backend::{BackendApiSession, BackendConfig, BackendManager, BackendRuntime, BackendStatus};
 use tauri::{Manager, RunEvent};
 
 struct BackendState(Arc<BackendRuntime>);
@@ -15,6 +15,11 @@ fn app_version() -> &'static str {
 #[tauri::command]
 fn backend_status(state: tauri::State<'_, BackendState>) -> BackendStatus {
     state.0.status()
+}
+
+#[tauri::command]
+fn backend_api_session(state: tauri::State<'_, BackendState>) -> Result<BackendApiSession, String> {
+    state.0.api_session()
 }
 
 fn resolve_launch_spec(
@@ -62,6 +67,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             app_version,
             backend_status,
+            backend_api_session,
             retry_backend
         ])
         .setup(|app| {

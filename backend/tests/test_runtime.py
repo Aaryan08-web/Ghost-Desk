@@ -45,17 +45,24 @@ def _close_ghost_handlers() -> None:
             pass
 
 
+def _auth_headers(token: str | None = None) -> dict[str, str]:
+    active = os.environ["GHOST_API_TOKEN"] if token is None else token
+    return {"Authorization": f"Bearer {active}"}
+
+
 def _wait_for_health(
     port: int,
     *,
+    api_token: str | None = None,
     timeout_s: float = 10.0,
 ) -> httpx.Response:
     deadline = time.monotonic() + timeout_s
     url = f"http://127.0.0.1:{port}/api/health"
+    headers = _auth_headers(api_token)
     last_error: Exception | None = None
     while time.monotonic() < deadline:
         try:
-            response = httpx.get(url, timeout=1.0)
+            response = httpx.get(url, headers=headers, timeout=1.0)
             if response.status_code == 200:
                 return response
         except httpx.HTTPError as exc:
@@ -81,6 +88,8 @@ def _spawn_runner(
     db_path: Path,
     log_dir: Path,
     instance_id: str | None = None,
+    api_token: str | None = None,
+    include_token: bool = True,
     shutdown_on_stdin: bool = True,
 ) -> subprocess.Popen[bytes]:
     env = os.environ.copy()
@@ -90,6 +99,12 @@ def _spawn_runner(
         env["GHOST_INSTANCE_ID"] = instance_id
     else:
         env.pop("GHOST_INSTANCE_ID", None)
+    if not include_token:
+        env.pop("GHOST_API_TOKEN", None)
+    elif api_token is not None:
+        env["GHOST_API_TOKEN"] = api_token
+    else:
+        env["GHOST_API_TOKEN"] = os.environ["GHOST_API_TOKEN"]
 
     cmd = [
         sys.executable,
@@ -209,8 +224,8 @@ def test_health_returns_instance_id(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     monkeypatch.setenv("LOG_DIR", str(tmp_path / "logs"))
     get_settings.cache_clear()
 
-    with TestClient(app) as client:
-        response = client.get("/api/health")
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        response = client.get("/api/health", headers=_auth_headers())
 
     assert response.status_code == 200
     assert response.json() == {
@@ -227,8 +242,8 @@ def test_health_missing_instance_id_returns_null(
     monkeypatch.setenv("LOG_DIR", str(tmp_path / "logs"))
     get_settings.cache_clear()
 
-    with TestClient(app) as client:
-        response = client.get("/api/health")
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        response = client.get("/api/health", headers=_auth_headers())
 
     assert response.status_code == 200
     assert response.json() == {
@@ -292,10 +307,11 @@ def test_logging_does_not_include_chat_content(
         "app.core.providers.ModelRouter.generate",
         new=AsyncMock(return_value=(assistant_sentinel, "local")),
     ):
-        with TestClient(app) as client:
+        with TestClient(app, base_url="http://127.0.0.1:8000") as client:
             response = client.post(
                 "/api/chat",
                 json={"message": user_sentinel, "provider": "local"},
+                headers=_auth_headers(),
             )
 
     assert response.status_code == 200
@@ -471,8 +487,8 @@ def test_runner_and_lifespan_share_log_dir_from_dotenv(
         initial_handlers = list(logger.handlers)
         assert len(initial_handlers) == 2  # rotating file + stderr
 
-        with TestClient(app) as client:
-            response = client.get("/api/health")
+        with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+            response = client.get("/api/health", headers=_auth_headers())
 
         assert response.status_code == 200
         # Lifespan must preserve both existing managed handlers without duplicating or dropping.
@@ -485,6 +501,46 @@ def test_runner_and_lifespan_share_log_dir_from_dotenv(
     content = log_file.read_text(encoding="utf-8")
     assert "backend_starting" in content
     assert "backend_shutdown_complete" in content
+
+
+def test_runner_missing_api_token_exits_nonzero(tmp_path: Path) -> None:
+    port = _free_port()
+    log_dir = tmp_path / "logs"
+    db_path = tmp_path / "test.db"
+
+    proc = _spawn_runner(
+        port=port,
+        db_path=db_path,
+        log_dir=log_dir,
+        instance_id=f"no-token-{uuid4()}",
+        include_token=False,
+    )
+    try:
+        exit_code = proc.wait(timeout=10)
+        assert exit_code == 2
+        stderr = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", errors="replace")
+        assert "GHOST_API_TOKEN" in stderr
+    finally:
+        _terminate_proc(proc)
+
+
+def test_runner_empty_api_token_exits_nonzero(tmp_path: Path) -> None:
+    port = _free_port()
+    log_dir = tmp_path / "logs"
+    db_path = tmp_path / "test.db"
+
+    proc = _spawn_runner(
+        port=port,
+        db_path=db_path,
+        log_dir=log_dir,
+        instance_id=f"empty-token-{uuid4()}",
+        api_token="   ",
+    )
+    try:
+        exit_code = proc.wait(timeout=10)
+        assert exit_code == 2
+    finally:
+        _terminate_proc(proc)
 
 
 def test_conftest_isolates_log_dir_from_localappdata() -> None:

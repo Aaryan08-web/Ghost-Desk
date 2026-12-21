@@ -102,6 +102,8 @@ class Settings(BaseSettings):
     )
     log_level: str = "INFO"
     ghost_instance_id: str | None = None
+    ghost_api_token: str | None = None
+    allowed_hosts_config: str = "127.0.0.1,localhost"
     cors_origins: str = (
         "http://localhost:1420,http://127.0.0.1:1420,"
         "tauri://localhost,http://tauri.localhost"
@@ -118,13 +120,21 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    @field_validator("ghost_instance_id", mode="before")
+    @field_validator("ghost_instance_id", "ghost_api_token", mode="before")
     @classmethod
-    def _normalize_instance_id(cls, value: object) -> str | None:
+    def _normalize_optional_text(cls, value: object) -> str | None:
         if value is None:
             return None
         text = str(value).strip()
         return text if text else None
+
+    @property
+    def allowed_hosts(self) -> list[str]:
+        return [
+            host.strip()
+            for host in self.allowed_hosts_config.split(",")
+            if host.strip()
+        ]
 
     @property
     def allowed_origins(self) -> list[str]:
