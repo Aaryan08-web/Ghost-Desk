@@ -4,24 +4,7 @@ export type SseEvent =
   | { event: 'done'; data: { conversation_id: string; provider: string; status: string } }
   | { event: 'error'; data: { message: string } }
 
-function parseFrame(rawFrame: string): SseEvent | null {
-  let eventName = ''
-  const dataLines: string[] = []
-
-  for (const line of rawFrame.split('\n')) {
-    if (!line || line.startsWith(':')) continue
-    const colonIdx = line.indexOf(':')
-    const field = colonIdx === -1 ? line : line.slice(0, colonIdx)
-    let value = colonIdx === -1 ? '' : line.slice(colonIdx + 1)
-    if (value.startsWith(' ')) value = value.slice(1)
-
-    if (field === 'event') {
-      eventName = value.trim()
-    } else if (field === 'data') {
-      dataLines.push(value)
-    }
-  }
-
+function buildEvent(eventName: string, dataLines: string[]): SseEvent | null {
   if (!eventName || dataLines.length === 0) return null
   const payload = JSON.parse(dataLines.join('\n'))
 
@@ -42,8 +25,9 @@ function parseFrame(rawFrame: string): SseEvent | null {
 
 /**
  * Incrementally parse SSE frames from a byte stream.
- * Handles arbitrary chunk splits, CRLF/LF line endings, and multi-byte UTF-8
- * sequences split across network chunk boundaries.
+ * Handles LF, CRLF, and lone CR line endings (including CRLF split across
+ * chunk boundaries), multi-byte UTF-8 sequences split across chunks,
+ * multiple data lines, comments, and final events without a trailing blank line.
  */
 export async function parseSseStream(
   stream: ReadableStream<Uint8Array>,
@@ -51,32 +35,87 @@ export async function parseSseStream(
 ): Promise<void> {
   const reader = stream.getReader()
   const decoder = new TextDecoder('utf-8')
+
   let buffer = ''
+  let pendingCR = false
+  let eventName = ''
+  let dataLines: string[] = []
+
+  const flushEvent = () => {
+    const parsed = buildEvent(eventName, dataLines)
+    eventName = ''
+    dataLines = []
+    if (parsed) onEvent(parsed)
+  }
+
+  const processLine = (line: string) => {
+    if (line === '') {
+      flushEvent()
+      return
+    }
+    if (line.startsWith(':')) return
+
+    const colonIdx = line.indexOf(':')
+    const field = colonIdx === -1 ? line : line.slice(0, colonIdx)
+    let value = colonIdx === -1 ? '' : line.slice(colonIdx + 1)
+    if (value.startsWith(' ')) value = value.slice(1)
+
+    if (field === 'event') {
+      eventName = value.trim()
+    } else if (field === 'data') {
+      dataLines.push(value)
+    }
+  }
+
+  const feedText = (chunkText: string) => {
+    if (!chunkText) return
+    let start = 0
+    if (pendingCR) {
+      pendingCR = false
+      if (chunkText[0] === '\n') {
+        start = 1
+      }
+    }
+
+    for (let i = start; i < chunkText.length; i++) {
+      const ch = chunkText[i]
+      if (ch === '\r') {
+        processLine(buffer + chunkText.slice(start, i))
+        buffer = ''
+        if (i + 1 < chunkText.length) {
+          if (chunkText[i + 1] === '\n') {
+            i += 1
+          }
+        } else {
+          pendingCR = true
+        }
+        start = i + 1
+      } else if (ch === '\n') {
+        processLine(buffer + chunkText.slice(start, i))
+        buffer = ''
+        start = i + 1
+      }
+    }
+
+    if (start < chunkText.length) {
+      buffer += chunkText.slice(start)
+    }
+  }
 
   try {
     while (true) {
       const { value, done } = await reader.read()
       if (done) break
-
-      buffer += decoder.decode(value, { stream: true })
-      buffer = buffer.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
-
-      let sepIdx = buffer.indexOf('\n\n')
-      while (sepIdx !== -1) {
-        const frame = buffer.slice(0, sepIdx)
-        buffer = buffer.slice(sepIdx + 2)
-        const parsed = parseFrame(frame)
-        if (parsed) onEvent(parsed)
-        sepIdx = buffer.indexOf('\n\n')
-      }
+      feedText(decoder.decode(value, { stream: true }))
     }
 
-    buffer += decoder.decode()
-    buffer = buffer.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
-    if (buffer.trim()) {
-      const parsed = parseFrame(buffer)
-      if (parsed) onEvent(parsed)
+    const tail = decoder.decode()
+    if (tail) feedText(tail)
+    if (buffer.length > 0) {
+      processLine(buffer)
+      buffer = ''
     }
+    flushEvent()
   } finally {
     reader.releaseLock()
   }

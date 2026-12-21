@@ -275,7 +275,8 @@ def test_ollama_provider_stream_parses_ndjson_and_handles_errors() -> None:
 def test_openai_provider_stream_parses_deltas_and_closes_stream() -> None:
     settings = Settings(openai_api_key="sk-test-dummy-not-real", openai_model="gpt-4.1-mini")
     provider = OpenAIProvider(settings)
-    closed = {"flag": False}
+    stream_closes = {"count": 0}
+    client_closes = {"count": 0}
 
     class _FakeOpenAIStream:
         def __aiter__(self):
@@ -287,17 +288,140 @@ def test_openai_provider_stream_parses_deltas_and_closes_stream() -> None:
             yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="reply"))])
 
         async def close(self):
-            closed["flag"] = True
+            stream_closes["count"] += 1
 
     async def fake_create(**kwargs):
         assert kwargs["stream"] is True
         return _FakeOpenAIStream()
 
+    async def fake_client_close():
+        client_closes["count"] += 1
+
     async def collect() -> list[str]:
         return [chunk async for chunk in provider.stream([{"role": "user", "content": "hi"}])]
 
-    with patch.object(provider.client.chat.completions, "create", side_effect=fake_create):
+    with (
+        patch.object(provider.client.chat.completions, "create", side_effect=fake_create),
+        patch.object(provider.client, "close", side_effect=fake_client_close),
+    ):
         result = asyncio.run(collect())
+        # Calling aclose() again must be a no-op (no double close).
+        asyncio.run(provider.aclose())
 
     assert result == ["Cloud ", "reply"]
-    assert closed["flag"] is True
+    assert stream_closes["count"] == 1
+    assert client_closes["count"] == 1
+
+
+def test_openai_provider_stream_cleans_up_on_error_and_cancellation() -> None:
+    # 1. Error during streaming closes both stream and client.
+    settings = Settings(openai_api_key="sk-test-dummy-not-real", openai_model="gpt-4.1-mini")
+    provider_err = OpenAIProvider(settings)
+    err_closes = {"stream": 0, "client": 0}
+
+    class _FailingStream:
+        def __aiter__(self):
+            return self._gen()
+
+        async def _gen(self):
+            yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="part"))])
+            raise RuntimeError("boom-secret-detail")
+
+        async def close(self):
+            err_closes["stream"] += 1
+
+    async def fake_err_create(**kwargs):
+        return _FailingStream()
+
+    async def fake_err_client_close():
+        err_closes["client"] += 1
+
+    async def run_err():
+        return [c async for c in provider_err.stream([{"role": "user", "content": "hi"}])]
+
+    with (
+        patch.object(provider_err.client.chat.completions, "create", side_effect=fake_err_create),
+        patch.object(provider_err.client, "close", side_effect=fake_err_client_close),
+    ):
+        with pytest.raises(ProviderError, match="RuntimeError"):
+            asyncio.run(run_err())
+
+    assert err_closes == {"stream": 1, "client": 1}
+
+    # 2. Cancellation propagates CancelledError and closes both stream and client.
+    provider_cancel = OpenAIProvider(settings)
+    cancel_closes = {"stream": 0, "client": 0}
+
+    class _SlowStream:
+        def __aiter__(self):
+            return self._gen()
+
+        async def _gen(self):
+            yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="hi"))])
+            await asyncio.sleep(10)
+
+        async def close(self):
+            cancel_closes["stream"] += 1
+
+    async def fake_cancel_create(**kwargs):
+        return _SlowStream()
+
+    async def fake_cancel_client_close():
+        cancel_closes["client"] += 1
+
+    async def run_cancel():
+        gen = provider_cancel.stream([{"role": "user", "content": "hi"}])
+        first = await gen.__anext__()
+        assert first == "hi"
+        await gen.aclose()
+
+    with (
+        patch.object(
+            provider_cancel.client.chat.completions,
+            "create",
+            side_effect=fake_cancel_create,
+        ),
+        patch.object(provider_cancel.client, "close", side_effect=fake_cancel_client_close),
+    ):
+        asyncio.run(run_cancel())
+
+    assert cancel_closes == {"stream": 1, "client": 1}
+
+
+def test_openai_provider_generate_closes_client_on_success_and_error() -> None:
+    settings = Settings(openai_api_key="sk-test-dummy-not-real", openai_model="gpt-4.1-mini")
+
+    p_ok = OpenAIProvider(settings)
+    ok_closes = {"count": 0}
+
+    async def fake_ok_create(**kwargs):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="answer"))]
+        )
+
+    async def fake_ok_close():
+        ok_closes["count"] += 1
+
+    with (
+        patch.object(p_ok.client.chat.completions, "create", side_effect=fake_ok_create),
+        patch.object(p_ok.client, "close", side_effect=fake_ok_close),
+    ):
+        assert asyncio.run(p_ok.generate([{"role": "user", "content": "hi"}])) == "answer"
+    assert ok_closes["count"] == 1
+
+    p_fail = OpenAIProvider(settings)
+    fail_closes = {"count": 0}
+
+    async def fake_fail_create(**kwargs):
+        raise RuntimeError("secret-boom")
+
+    async def fake_fail_close():
+        fail_closes["count"] += 1
+
+    with (
+        patch.object(p_fail.client.chat.completions, "create", side_effect=fake_fail_create),
+        patch.object(p_fail.client, "close", side_effect=fake_fail_close),
+    ):
+        with pytest.raises(ProviderError, match="RuntimeError"):
+            asyncio.run(p_fail.generate([{"role": "user", "content": "hi"}]))
+    assert fail_closes["count"] == 1

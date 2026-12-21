@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { isValidElement, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { Check, Copy } from 'lucide-react'
@@ -61,21 +61,24 @@ export function MarkdownMessage({ content }: { content: string }) {
               </div>
             )
           },
-          code({ className, children, ...props }) {
-            const match = /language-([^\s]+)/.exec(className || '')
-            const raw = String(children).replace(/\n$/, '')
-            const isBlock = Boolean(match) || raw.includes('\n')
-            if (isBlock) {
-              return <CodeBlock language={match ? match[1] : 'text'} code={raw} />
+          pre({ children }) {
+            if (isValidElement<{ className?: string; children?: React.ReactNode }>(children)) {
+              const className = children.props.className || ''
+              const match = /language-([^\s]+)/.exec(className)
+              const rawText =
+                children.props.children === undefined || children.props.children === null
+                  ? ''
+                  : String(children.props.children).replace(/\n$/, '')
+              return <CodeBlock language={match ? match[1] : 'text'} code={rawText} />
             }
+            return <CodeBlock language="text" code={children ? String(children).replace(/\n$/, '') : ''} />
+          },
+          code({ className, children, ...props }) {
             return (
-              <code className="mdInlineCode" {...props}>
+              <code className={className ? `mdInlineCode ${className}` : 'mdInlineCode'} {...props}>
                 {children}
               </code>
             )
-          },
-          pre({ children }) {
-            return <>{children}</>
           },
         }}
       >

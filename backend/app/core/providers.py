@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 import asyncio
 from collections.abc import AsyncIterator
+import inspect
 import json
 
 import httpx
@@ -11,6 +12,17 @@ from app.core.config import Settings
 
 class ProviderError(RuntimeError):
     pass
+
+
+async def _close_async_resource(resource: object | None) -> None:
+    """Safely close a sync or async client/stream resource if it defines ``close()``."""
+    if resource is None:
+        return
+    close = getattr(resource, "close", None)
+    if callable(close):
+        result = close()
+        if inspect.isawaitable(result):
+            await result
 
 
 class ModelProvider(ABC):
@@ -32,6 +44,13 @@ class OpenAIProvider(ModelProvider):
             timeout=settings.request_timeout_seconds,
         )
         self.model = settings.openai_model
+        self._client_closed = False
+
+    async def aclose(self) -> None:
+        if self._client_closed:
+            return
+        self._client_closed = True
+        await _close_async_resource(self.client)
 
     async def generate(self, messages: list[dict[str, str]]) -> str:
         try:
@@ -40,11 +59,18 @@ class OpenAIProvider(ModelProvider):
                 messages=messages,
             )
             return response.choices[0].message.content or ""
+        except asyncio.CancelledError:
+            raise
+        except ProviderError:
+            raise
         except Exception as exc:
             raise ProviderError(f"Cloud model request failed: {exc.__class__.__name__}") from exc
+        finally:
+            await self.aclose()
 
     async def stream(self, messages: list[dict[str, str]]) -> AsyncIterator[str]:
         response_stream = None
+        stream_closed = False
         try:
             response_stream = await self.client.chat.completions.create(
                 model=self.model,
@@ -65,12 +91,10 @@ class OpenAIProvider(ModelProvider):
         except Exception as exc:
             raise ProviderError(f"Cloud model request failed: {exc.__class__.__name__}") from exc
         finally:
-            if response_stream is not None:
-                close = getattr(response_stream, "close", None)
-                if callable(close):
-                    result = close()
-                    if asyncio.iscoroutine(result):
-                        await result
+            if response_stream is not None and not stream_closed:
+                stream_closed = True
+                await _close_async_resource(response_stream)
+            await self.aclose()
 
 
 class OllamaProvider(ModelProvider):
@@ -89,6 +113,8 @@ class OllamaProvider(ModelProvider):
                 response.raise_for_status()
                 payload = response.json()
                 return payload.get("message", {}).get("content", "")
+        except asyncio.CancelledError:
+            raise
         except (httpx.HTTPError, ValueError) as exc:
             raise ProviderError(
                 f"Local model unavailable. Check Ollama is running and model '{self.model}' is installed."
