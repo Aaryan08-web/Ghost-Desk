@@ -1,14 +1,39 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import { Activity, AudioWaveform, BrainCircuit, Cpu, Globe2, MessageSquare, Mic, RefreshCw, Send, Settings2, ShieldCheck, Sparkles } from 'lucide-react'
+import {
+  Activity,
+  AudioWaveform,
+  BrainCircuit,
+  Check,
+  Cpu,
+  Globe2,
+  MessageSquare,
+  Mic,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Send,
+  Settings2,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react'
 
 const API = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000/api'
 // Dev-only browser fallback token. Statically eliminated in production builds.
 const DEV_BROWSER_TOKEN = import.meta.env.DEV ? (import.meta.env.VITE_DEV_API_TOKEN as string | undefined) : undefined
 const POLL_INTERVAL_MS = 850
 const CONFIG_RETRY_DELAYS_MS = [500, 1000, 2000]
+const MAX_CONVERSATION_TITLE_LENGTH = 80
 
 type Message = { role: 'user' | 'assistant'; content: string }
+type ConversationSummary = {
+  id: string
+  title: string
+  created_at: string
+  updated_at: string
+}
 type LifecycleState = 'starting' | 'ready' | 'failed' | 'stopping' | 'stopped'
 type ConfigState = 'loading' | 'ready' | 'failed'
 type BackendStatus = {
@@ -22,6 +47,11 @@ type BackendStatus = {
 type ApiSession = {
   instance_id: string
   api_token: string
+}
+
+const WELCOME_MESSAGE: Message = {
+  role: 'assistant',
+  content: 'Good day. GHOST desktop is online. Choose a model and start a conversation.',
 }
 
 const STATE_LABELS: Record<LifecycleState, string> = {
@@ -39,10 +69,18 @@ function apiFetch(path: string, token: string, init?: RequestInit): Promise<Resp
 }
 
 export default function App() {
-  const [messages, setMessages] = useState<Message[]>([{ role: 'assistant', content: 'Good day. GHOST desktop is online. Choose a model and start a conversation.' }])
+  const [messages, setMessages] = useState<Message[]>([WELCOME_MESSAGE])
   const [text, setText] = useState('')
   const [provider, setProvider] = useState<'local' | 'cloud'>('local')
   const [conversationId, setConversationId] = useState<string>()
+  const [conversations, setConversations] = useState<ConversationSummary[]>([])
+  const [conversationsLoading, setConversationsLoading] = useState(false)
+  const [loadingConversationId, setLoadingConversationId] = useState<string | null>(null)
+  const [conversationError, setConversationError] = useState<string | null>(null)
+  const [editingConversationId, setEditingConversationId] = useState<string | null>(null)
+  const [editingTitle, setEditingTitle] = useState('')
+  const [deletingConversationId, setDeletingConversationId] = useState<string | null>(null)
+  const [conversationActionBusy, setConversationActionBusy] = useState(false)
   const [busy, setBusy] = useState(false)
   const [backend, setBackend] = useState<BackendStatus>({
     state: 'starting',
@@ -63,10 +101,31 @@ export default function App() {
   const configRunIdRef = useRef(0)
   const configAbortRef = useRef<AbortController | null>(null)
   const configTimerRef = useRef<number | null>(null)
+  const listAbortRef = useRef<AbortController | null>(null)
+  const selectAbortRef = useRef<AbortController | null>(null)
+  const selectRequestIdRef = useRef(0)
+  const activeConversationIdRef = useRef<string | undefined>(undefined)
+
+  useEffect(() => {
+    activeConversationIdRef.current = conversationId
+  }, [conversationId])
 
   const clearApiSession = useCallback(() => {
     apiSessionRef.current = null
     setSessionInstanceId(null)
+  }, [])
+
+  const cancelPendingConversations = useCallback(() => {
+    selectRequestIdRef.current += 1
+    if (listAbortRef.current !== null) {
+      listAbortRef.current.abort()
+      listAbortRef.current = null
+    }
+    if (selectAbortRef.current !== null) {
+      selectAbortRef.current.abort()
+      selectAbortRef.current = null
+    }
+    setLoadingConversationId(null)
   }, [])
 
   const cancelPendingConfig = useCallback(() => {
@@ -80,6 +139,103 @@ export default function App() {
       configAbortRef.current = null
     }
   }, [])
+
+  const getValidSession = useCallback((): ApiSession | null => {
+    const session = apiSessionRef.current
+    if (!session) return null
+    if (backend.instance_id && session.instance_id !== backend.instance_id) return null
+    return session
+  }, [backend.instance_id])
+
+  const loadConversations = useCallback(async (session: ApiSession) => {
+    if (listAbortRef.current !== null) {
+      listAbortRef.current.abort()
+    }
+    const controller = new AbortController()
+    listAbortRef.current = controller
+    setConversationsLoading(true)
+
+    try {
+      const response = await apiFetch('/conversations', session.api_token, {
+        signal: controller.signal,
+      })
+      if (!response.ok) {
+        const errData = await response.json().catch(() => null)
+        throw new Error(errData?.detail || `HTTP ${response.status}`)
+      }
+      const data = (await response.json()) as ConversationSummary[]
+      if (!mountedRef.current || listAbortRef.current !== controller) return
+      if (apiSessionRef.current?.instance_id !== session.instance_id) return
+      setConversations(Array.isArray(data) ? data : [])
+      setConversationError(null)
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return
+      if (!mountedRef.current || listAbortRef.current !== controller) return
+      setConversationError(
+        `Could not load conversations: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      )
+    } finally {
+      if (listAbortRef.current === controller) {
+        listAbortRef.current = null
+        if (mountedRef.current) setConversationsLoading(false)
+      }
+    }
+  }, [])
+
+  const selectConversation = useCallback(async (targetId: string) => {
+    const session = getValidSession()
+    if (!session) {
+      setConversationError('Backend session unavailable. Please wait for reconnection.')
+      return
+    }
+
+    if (selectAbortRef.current !== null) {
+      selectAbortRef.current.abort()
+    }
+    const controller = new AbortController()
+    selectAbortRef.current = controller
+    const requestId = ++selectRequestIdRef.current
+
+    setEditingConversationId(null)
+    setDeletingConversationId(null)
+    setConversationError(null)
+    setLoadingConversationId(targetId)
+
+    try {
+      const response = await apiFetch(`/conversations/${encodeURIComponent(targetId)}`, session.api_token, {
+        signal: controller.signal,
+      })
+      if (!response.ok) {
+        const errData = await response.json().catch(() => null)
+        throw new Error(errData?.detail || `HTTP ${response.status}`)
+      }
+      const data = await response.json()
+      if (!mountedRef.current || selectRequestIdRef.current !== requestId) return
+      if (apiSessionRef.current?.instance_id !== session.instance_id) return
+
+      const loadedMessages: Message[] = Array.isArray(data?.messages)
+        ? data.messages.map((m: { role: 'user' | 'assistant'; content: string }) => ({
+            role: m.role,
+            content: m.content,
+          }))
+        : []
+      setConversationId(targetId)
+      setMessages(loadedMessages.length > 0 ? loadedMessages : [WELCOME_MESSAGE])
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return
+      if (!mountedRef.current || selectRequestIdRef.current !== requestId) return
+      setConversationError(
+        `Could not open conversation: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      )
+    } finally {
+      if (selectAbortRef.current === controller) {
+        selectAbortRef.current = null
+      }
+      if (mountedRef.current && selectRequestIdRef.current === requestId) {
+        setLoadingConversationId(null)
+      }
+    }
+  }, [getValidSession])
 
   useEffect(() => {
     mountedRef.current = true
@@ -192,15 +348,19 @@ export default function App() {
       abortController.abort()
       window.clearInterval(timer)
       cancelPendingConfig()
+      cancelPendingConversations()
       clearApiSession()
     }
-  }, [cancelPendingConfig, clearApiSession])
+  }, [cancelPendingConfig, cancelPendingConversations, clearApiSession])
 
   useEffect(() => {
     // Cancel any in-flight request or scheduled retry whenever backend state/instance changes
     // or the user explicitly retries configuration.
     cancelPendingConfig()
+    cancelPendingConversations()
     clearApiSession()
+    setEditingConversationId(null)
+    setDeletingConversationId(null)
     if (backend.state !== 'ready') return
 
     const runId = configRunIdRef.current
@@ -276,13 +436,15 @@ export default function App() {
 
     return () => {
       cancelPendingConfig()
+      cancelPendingConversations()
       clearApiSession()
     }
-  }, [backend.state, backend.instance_id, configReloadToken, cancelPendingConfig, clearApiSession])
+  }, [backend.state, backend.instance_id, configReloadToken, cancelPendingConfig, cancelPendingConversations, clearApiSession])
 
   async function retryConnection() {
     if (!isTauri() || retrying || !backend.retry_allowed) return
     cancelPendingConfig()
+    cancelPendingConversations()
     clearApiSession()
     setRetrying(true)
     try {
@@ -320,6 +482,152 @@ export default function App() {
     && (!backend.instance_id || activeSession.instance_id === backend.instance_id)
 
   const chatEnabled = backend.state === 'ready' && configState === 'ready' && sessionValid
+
+  useEffect(() => {
+    if (!chatEnabled) return
+    const session = apiSessionRef.current
+    if (!session) return
+    void loadConversations(session)
+  }, [chatEnabled, sessionInstanceId, loadConversations])
+
+  async function handleNewChat() {
+    const session = getValidSession()
+    if (!chatEnabled || !session || conversationActionBusy || busy) return
+
+    cancelPendingConversations()
+    setEditingConversationId(null)
+    setDeletingConversationId(null)
+    setConversationError(null)
+    setConversationActionBusy(true)
+
+    try {
+      const response = await apiFetch('/conversations', session.api_token, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+      const data = await response.json().catch(() => null)
+      if (!response.ok) throw new Error(data?.detail || `HTTP ${response.status}`)
+      if (!mountedRef.current || apiSessionRef.current?.instance_id !== session.instance_id) return
+
+      const created = data as ConversationSummary
+      setConversations(prev => [created, ...prev.filter(item => item.id !== created.id)])
+      setConversationId(created.id)
+      setMessages([WELCOME_MESSAGE])
+      setText('')
+    } catch (error) {
+      if (!mountedRef.current) return
+      setConversationError(
+        `Could not create conversation: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      )
+    } finally {
+      if (mountedRef.current) setConversationActionBusy(false)
+    }
+  }
+
+  function startRename(conv: ConversationSummary) {
+    setDeletingConversationId(null)
+    setConversationError(null)
+    setEditingConversationId(conv.id)
+    setEditingTitle(conv.title)
+  }
+
+  function cancelRename() {
+    setEditingConversationId(null)
+    setEditingTitle('')
+  }
+
+  async function submitRename(convId: string) {
+    const session = getValidSession()
+    if (!session || conversationActionBusy) return
+
+    const normalized = editingTitle.replace(/\s+/g, ' ').trim()
+    if (!normalized) {
+      setConversationError('Conversation title cannot be empty.')
+      return
+    }
+    if (normalized.length > MAX_CONVERSATION_TITLE_LENGTH) {
+      setConversationError(`Conversation title must be at most ${MAX_CONVERSATION_TITLE_LENGTH} characters.`)
+      return
+    }
+
+    setConversationActionBusy(true)
+    setConversationError(null)
+    try {
+      const response = await apiFetch(`/conversations/${encodeURIComponent(convId)}`, session.api_token, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: normalized }),
+      })
+      const data = await response.json().catch(() => null)
+      if (!response.ok) throw new Error(data?.detail || `HTTP ${response.status}`)
+      if (!mountedRef.current || apiSessionRef.current?.instance_id !== session.instance_id) return
+
+      const updated = data as ConversationSummary
+      setConversations(prev => [updated, ...prev.filter(item => item.id !== updated.id)])
+      setEditingConversationId(null)
+      setEditingTitle('')
+    } catch (error) {
+      if (!mountedRef.current) return
+      setConversationError(
+        `Could not rename conversation: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      )
+    } finally {
+      if (mountedRef.current) setConversationActionBusy(false)
+    }
+  }
+
+  function requestDelete(convId: string) {
+    if (busy && activeConversationIdRef.current === convId) {
+      setConversationError('Wait for the current response before deleting this conversation.')
+      return
+    }
+    setEditingConversationId(null)
+    setConversationError(null)
+    setDeletingConversationId(convId)
+  }
+
+  async function confirmDelete(convId: string) {
+    const session = getValidSession()
+    if (!session || conversationActionBusy) return
+    if (busy && activeConversationIdRef.current === convId) {
+      setConversationError('Wait for the current response before deleting this conversation.')
+      return
+    }
+
+    setConversationActionBusy(true)
+    setConversationError(null)
+    try {
+      const response = await apiFetch(`/conversations/${encodeURIComponent(convId)}`, session.api_token, {
+        method: 'DELETE',
+      })
+      const data = await response.json().catch(() => null)
+      if (!response.ok) throw new Error(data?.detail || `HTTP ${response.status}`)
+      if (!mountedRef.current || apiSessionRef.current?.instance_id !== session.instance_id) return
+
+      const remaining = conversations.filter(item => item.id !== convId)
+      setConversations(remaining)
+      setDeletingConversationId(null)
+
+      if (activeConversationIdRef.current === convId) {
+        cancelPendingConversations()
+        if (remaining.length > 0) {
+          void selectConversation(remaining[0].id)
+        } else {
+          setConversationId(undefined)
+          setMessages([WELCOME_MESSAGE])
+        }
+      }
+    } catch (error) {
+      if (!mountedRef.current) return
+      setConversationError(
+        `Could not delete conversation: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      )
+    } finally {
+      if (mountedRef.current) setConversationActionBusy(false)
+    }
+  }
+
   const showConfigBanner = backend.state === 'ready' && configState !== 'ready'
   const showBackendBanner = backend.state !== 'ready'
 
@@ -341,25 +649,40 @@ export default function App() {
 
   async function send() {
     const value = text.trim()
-    const session = apiSessionRef.current
+    const session = getValidSession()
     if (!value || busy || !chatEnabled || !session) return
-    if (backend.instance_id && session.instance_id !== backend.instance_id) return
+    const targetConversationId = activeConversationIdRef.current
     setMessages(old => [...old, { role: 'user', content: value }])
-    setText(''); setBusy(true)
+    setText('')
+    setBusy(true)
     try {
       const response = await apiFetch('/chat', session.api_token, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: value, conversation_id: conversationId, provider }),
+        body: JSON.stringify({ message: value, conversation_id: targetConversationId, provider }),
       })
-      const data = await response.json()
-      if (!response.ok) throw new Error(data.detail || 'Request failed')
+      const data = await response.json().catch(() => null)
+      if (!response.ok) throw new Error(data?.detail || 'Request failed')
+      if (!mountedRef.current || apiSessionRef.current?.instance_id !== session.instance_id) return
       setConversationId(data.conversation_id)
       setMessages(old => [...old, { role: 'assistant', content: data.response }])
+      void loadConversations(session)
     } catch (error) {
-      setMessages(old => [...old, { role: 'assistant', content: `I couldn't complete that request: ${error instanceof Error ? error.message : 'Unknown error'}` }])
-    } finally { setBusy(false) }
+      if (!mountedRef.current) return
+      setMessages(old => [
+        ...old,
+        {
+          role: 'assistant',
+          content: `I couldn't complete that request: ${error instanceof Error ? error.message : 'Unknown error'}`,
+        },
+      ])
+    } finally {
+      if (mountedRef.current) setBusy(false)
+    }
   }
+
+  const activeConversationTitle =
+    conversations.find(c => c.id === conversationId)?.title || 'Conversation'
 
   const composerPlaceholder = chatEnabled
     ? 'Message GHOST…'
@@ -380,11 +703,160 @@ export default function App() {
       <div className="brand"><div className="brandmark"><AudioWaveform size={22}/></div><div><b>GHOST</b><small>INTELLIGENCE SYSTEM</small></div></div>
       <div className="navlabel">WORKSPACE</div>
       <div className="nav active"><MessageSquare size={17}/> Assistant</div>
+      <button
+        type="button"
+        className="newChatBtn"
+        onClick={() => { void handleNewChat() }}
+        disabled={!chatEnabled || conversationActionBusy || busy}
+        aria-label="Start a new chat"
+      >
+        <Plus size={15}/> New Chat
+      </button>
+
+      <div className="convSection">
+        <div className="navlabel convHeader">
+          <span>CONVERSATIONS</span>
+          {conversationsLoading && <span className="convMeta">…</span>}
+        </div>
+        {conversationError && (
+          <div className="convError" role="alert">
+            <span>{conversationError}</span>
+            <button
+              type="button"
+              className="convIconBtn"
+              onClick={() => setConversationError(null)}
+              aria-label="Dismiss conversation error"
+            >
+              <X size={12}/>
+            </button>
+          </div>
+        )}
+        <div className="convList" role="list" aria-label="Conversation history">
+          {conversations.length === 0 && !conversationsLoading && (
+            <div className="convEmpty">
+              {chatEnabled ? 'No saved conversations yet.' : 'Connect to load history.'}
+            </div>
+          )}
+          {conversations.map(conv => {
+            const isActive = conv.id === conversationId
+            const isEditing = editingConversationId === conv.id
+            const isDeleting = deletingConversationId === conv.id
+            const isSendingThis = busy && isActive
+            return (
+              <div
+                key={conv.id}
+                role="listitem"
+                className={`convItem${isActive ? ' active' : ''}${isDeleting ? ' confirmDelete' : ''}`}
+              >
+                {isEditing ? (
+                  <form
+                    className="convEditForm"
+                    onSubmit={e => {
+                      e.preventDefault()
+                      void submitRename(conv.id)
+                    }}
+                  >
+                    <input
+                      className="convEditInput"
+                      value={editingTitle}
+                      maxLength={MAX_CONVERSATION_TITLE_LENGTH}
+                      onChange={e => setEditingTitle(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Escape') cancelRename()
+                      }}
+                      aria-label="Conversation title"
+                      autoFocus
+                    />
+                    <button
+                      type="submit"
+                      className="convIconBtn"
+                      disabled={conversationActionBusy}
+                      aria-label="Save conversation title"
+                    >
+                      <Check size={13}/>
+                    </button>
+                    <button
+                      type="button"
+                      className="convIconBtn"
+                      onClick={cancelRename}
+                      disabled={conversationActionBusy}
+                      aria-label="Cancel rename"
+                    >
+                      <X size={13}/>
+                    </button>
+                  </form>
+                ) : isDeleting ? (
+                  <div className="convDeleteConfirm">
+                    <span>Delete chat?</span>
+                    <div className="convActions alwaysVisible">
+                      <button
+                        type="button"
+                        className="convDeleteBtn"
+                        onClick={() => { void confirmDelete(conv.id) }}
+                        disabled={conversationActionBusy || isSendingThis}
+                        aria-label={`Confirm delete ${conv.title}`}
+                      >
+                        Delete
+                      </button>
+                      <button
+                        type="button"
+                        className="convCancelBtn"
+                        onClick={() => setDeletingConversationId(null)}
+                        disabled={conversationActionBusy}
+                        aria-label="Cancel delete"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="convSelectBtn"
+                      onClick={() => { void selectConversation(conv.id) }}
+                      disabled={!chatEnabled || busy}
+                      title={conv.title}
+                      aria-current={isActive ? 'true' : undefined}
+                    >
+                      <span className="convTitle">{conv.title}</span>
+                      {loadingConversationId === conv.id && <span className="convMeta">…</span>}
+                    </button>
+                    <div className="convActions">
+                      <button
+                        type="button"
+                        className="convIconBtn"
+                        onClick={() => startRename(conv)}
+                        disabled={!chatEnabled || conversationActionBusy}
+                        aria-label={`Rename ${conv.title}`}
+                        title="Rename"
+                      >
+                        <Pencil size={12}/>
+                      </button>
+                      <button
+                        type="button"
+                        className="convIconBtn danger"
+                        onClick={() => requestDelete(conv.id)}
+                        disabled={!chatEnabled || conversationActionBusy || isSendingThis}
+                        aria-label={`Delete ${conv.title}`}
+                        title={isSendingThis ? 'Cannot delete while sending' : 'Delete'}
+                      >
+                        <Trash2 size={12}/>
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      </div>
+
+      <div className="navlabel lower">MODULES</div>
       <div className="nav"><BrainCircuit size={17}/> Memory <span>SOON</span></div>
       <div className="nav"><Activity size={17}/> Automations <span>SOON</span></div>
       <div className="nav"><Cpu size={17}/> System monitor <span>SOON</span></div>
       <div className="nav"><Globe2 size={17}/> Intelligence <span>SOON</span></div>
-      <div className="navlabel lower">SYSTEM</div>
       <div className="nav"><Settings2 size={17}/> Settings</div>
       <div className="sidefoot"><ShieldCheck size={16}/> Permission-aware desktop assistant</div>
     </aside>
@@ -398,7 +870,7 @@ export default function App() {
         <div className="heroCopy"><div className="eyebrow">GHOST CORE · DESKTOP EDITION</div><h2>Intelligence, at your command.</h2><p>Cloud and local model connectivity, unified through one assistant interface.</p><div className="chips"><span><Sparkles size={13}/> Hybrid AI</span><span><ShieldCheck size={13}/> Local-first</span></div></div>
       </section>
       <section className="chat">
-        <div className="chathead"><div><b>Conversation</b><small>{modelInfo}</small></div><select value={provider} disabled={!chatEnabled} aria-label="AI provider" onChange={e => setProvider(e.target.value as 'local'|'cloud')}><option value="local">Local model</option><option value="cloud">Cloud model</option></select></div>
+        <div className="chathead"><div><b>{activeConversationTitle}</b><small>{modelInfo}</small></div><select value={provider} disabled={!chatEnabled} aria-label="AI provider" onChange={e => setProvider(e.target.value as 'local'|'cloud')}><option value="local">Local model</option><option value="cloud">Cloud model</option></select></div>
         {showBackendBanner && (
           <div className={`backendBanner ${backend.state}`} role="alert">
             <span>{backend.message}</span>

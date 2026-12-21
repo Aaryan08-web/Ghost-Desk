@@ -263,10 +263,10 @@ For local inference, pull a model suitable for your hardware (for example `qwen2
 ## Milestone workflow
 
 1. Work on one milestone at a time.
-2. Create a focused branch for each milestone or coherent change.
+2. Work directly on the single `main` branch (do not create feature branches or pull requests).
 3. Inspect the current code and Git status before editing.
-4. Make small, reviewable commits with meaningful messages.
-5. Run relevant tests and build checks before merging.
+4. Make small, reviewable commits directly on `main` with meaningful messages.
+5. Review the diff and run relevant tests and build checks before pushing to `origin/main`.
 6. Never claim a capability is complete without implementation and test evidence.
 7. Do not commit API keys, OAuth tokens, local databases, virtual environments, build outputs, or personal data.
 8. Do not delete user data or overwrite local work without an explicit review.

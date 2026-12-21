@@ -9,7 +9,7 @@ This plan is the execution checklist for the repository README. Milestones are s
 | 1 | Repository & Engineering Foundation | Complete |
 | 2 | Reliable Desktop & Backend Runtime | Complete |
 | 3 | Secure API & Data Foundation | Complete |
-| 4 | Complete Desktop Chat Experience | Planned |
+| 4 | Complete Desktop Chat Experience | In progress |
 | 5 | Hybrid AI Runtime & Resource Manager | Planned |
 | 6 | Safety Core, Permissions & Audit | Planned |
 | 7 | File & Software Project Intelligence | Planned |
@@ -20,8 +20,9 @@ This plan is the execution checklist for the repository README. Milestones are s
 ## Execution rules
 
 - A milestone is complete only when its exit criteria and tests pass.
-- Keep pull requests scoped to one milestone.
-- Review diffs before merging.
+- Work directly on the single `main` branch — do not create feature branches or pull requests.
+- Make focused, reviewable commits directly on `main`.
+- Review the diff and run relevant tests before pushing to `origin/main`.
 - Preserve user data and existing working features.
 - Document architecture decisions and migration steps.
 - Security and approval enforcement must live outside the language model.
@@ -65,10 +66,10 @@ Completed on `main` (M3.1, M3.1.1, and M3.2).
 
 Verified with Python pytest (69 passed), Rust fmt/check/test (16 passed + ignored sidecar test), frontend build, packaged backend smoke tests, and non-destructive migration check on a temporary copy of `backend/data/ghost.db` (original DB unchanged).
 
-## Next work item: M4 — Complete Desktop Chat Experience
+## In progress: M4 — Complete Desktop Chat Experience
 
-- Conversation list, create/switch/rename/delete, streaming, cancel, markdown/code display, robust error states, and settings.
-- Reflect actual provider configuration in the UI.
+- **M4.1 — Conversation Management & Persistent Chat History:** added `POST /api/conversations`, `PATCH /api/conversations/{conversation_id}`, and atomic `DELETE /api/conversations/{conversation_id}` (deleting messages then conversation inside one transaction, preserving foreign keys with no `ON DELETE CASCADE`), auto-title derivation on first `/api/chat` message without overwriting manual titles, and sidebar conversation history UI (New Chat, switch with stale-response cancellation, inline rename, inline delete confirmation, error handling).
+- **Remaining M4 stages:** streaming, cancel, markdown/code display, robust error states, and settings.
 - **Exit criteria:** Multiple conversations persist across restarts and chat controls work reliably.
 
 ## Remaining milestones
