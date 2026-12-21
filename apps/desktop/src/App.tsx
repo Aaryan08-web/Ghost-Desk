@@ -16,9 +16,12 @@ import {
   Settings2,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
   X,
 } from 'lucide-react'
+import { MarkdownMessage } from './MarkdownMessage'
+import { parseSseStream } from './streaming'
 
 const API = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000/api'
 // Dev-only browser fallback token. Statically eliminated in production builds.
@@ -27,7 +30,12 @@ const POLL_INTERVAL_MS = 850
 const CONFIG_RETRY_DELAYS_MS = [500, 1000, 2000]
 const MAX_CONVERSATION_TITLE_LENGTH = 80
 
-type Message = { role: 'user' | 'assistant'; content: string }
+type Message = {
+  id?: string
+  role: 'user' | 'assistant'
+  content: string
+  status?: 'streaming' | 'stopped' | 'error'
+}
 type ConversationSummary = {
   id: string
   title: string
@@ -105,6 +113,8 @@ export default function App() {
   const selectAbortRef = useRef<AbortController | null>(null)
   const selectRequestIdRef = useRef(0)
   const activeConversationIdRef = useRef<string | undefined>(undefined)
+  const chatAbortRef = useRef<AbortController | null>(null)
+  const chatRequestIdRef = useRef(0)
 
   useEffect(() => {
     activeConversationIdRef.current = conversationId
@@ -113,6 +123,20 @@ export default function App() {
   const clearApiSession = useCallback(() => {
     apiSessionRef.current = null
     setSessionInstanceId(null)
+  }, [])
+
+  const cancelGeneration = useCallback((markStopped = true) => {
+    chatRequestIdRef.current += 1
+    if (chatAbortRef.current !== null) {
+      chatAbortRef.current.abort()
+      chatAbortRef.current = null
+    }
+    if (markStopped) {
+      setMessages(prev =>
+        prev.map(msg => (msg.status === 'streaming' ? { ...msg, status: 'stopped' } : msg)),
+      )
+    }
+    setBusy(false)
   }, [])
 
   const cancelPendingConversations = useCallback(() => {
@@ -349,15 +373,17 @@ export default function App() {
       window.clearInterval(timer)
       cancelPendingConfig()
       cancelPendingConversations()
+      cancelGeneration(false)
       clearApiSession()
     }
-  }, [cancelPendingConfig, cancelPendingConversations, clearApiSession])
+  }, [cancelPendingConfig, cancelPendingConversations, cancelGeneration, clearApiSession])
 
   useEffect(() => {
     // Cancel any in-flight request or scheduled retry whenever backend state/instance changes
     // or the user explicitly retries configuration.
     cancelPendingConfig()
     cancelPendingConversations()
+    cancelGeneration(true)
     clearApiSession()
     setEditingConversationId(null)
     setDeletingConversationId(null)
@@ -437,14 +463,16 @@ export default function App() {
     return () => {
       cancelPendingConfig()
       cancelPendingConversations()
+      cancelGeneration(false)
       clearApiSession()
     }
-  }, [backend.state, backend.instance_id, configReloadToken, cancelPendingConfig, cancelPendingConversations, clearApiSession])
+  }, [backend.state, backend.instance_id, configReloadToken, cancelPendingConfig, cancelPendingConversations, cancelGeneration, clearApiSession])
 
   async function retryConnection() {
     if (!isTauri() || retrying || !backend.retry_allowed) return
     cancelPendingConfig()
     cancelPendingConversations()
+    cancelGeneration(true)
     clearApiSession()
     setRetrying(true)
     try {
@@ -651,33 +679,95 @@ export default function App() {
     const value = text.trim()
     const session = getValidSession()
     if (!value || busy || !chatEnabled || !session) return
+
+    const requestId = ++chatRequestIdRef.current
+    const assistantMsgId = `assistant-${requestId}-${Date.now()}`
     const targetConversationId = activeConversationIdRef.current
-    setMessages(old => [...old, { role: 'user', content: value }])
+    const controller = new AbortController()
+    chatAbortRef.current = controller
+
+    setMessages(old => [
+      ...old,
+      { id: `user-${requestId}-${Date.now()}`, role: 'user', content: value },
+      { id: assistantMsgId, role: 'assistant', content: '', status: 'streaming' },
+    ])
     setText('')
     setBusy(true)
+
+    const updateAssistant = (updater: (msg: Message) => Message) => {
+      setMessages(prev => prev.map(msg => (msg.id === assistantMsgId ? updater(msg) : msg)))
+    }
+
+    let sawTerminalEvent = false
     try {
-      const response = await apiFetch('/chat', session.api_token, {
+      const response = await apiFetch('/chat/stream', session.api_token, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: value, conversation_id: targetConversationId, provider }),
+        signal: controller.signal,
       })
-      const data = await response.json().catch(() => null)
-      if (!response.ok) throw new Error(data?.detail || 'Request failed')
-      if (!mountedRef.current || apiSessionRef.current?.instance_id !== session.instance_id) return
-      setConversationId(data.conversation_id)
-      setMessages(old => [...old, { role: 'assistant', content: data.response }])
-      void loadConversations(session)
+
+      if (!response.ok) {
+        const data = await response.json().catch(() => null)
+        throw new Error(data?.detail || `HTTP ${response.status}`)
+      }
+      if (!response.body) {
+        throw new Error('Streaming response body unavailable.')
+      }
+
+      await parseSseStream(response.body, ev => {
+        if (!mountedRef.current || chatRequestIdRef.current !== requestId) return
+        if (apiSessionRef.current?.instance_id !== session.instance_id) return
+
+        if (ev.event === 'start') {
+          setConversationId(ev.data.conversation_id)
+        } else if (ev.event === 'delta') {
+          updateAssistant(msg => ({ ...msg, content: msg.content + ev.data.text }))
+        } else if (ev.event === 'done') {
+          sawTerminalEvent = true
+          setConversationId(ev.data.conversation_id)
+          updateAssistant(msg => ({
+            ...msg,
+            content: msg.content || 'No response text was returned by the model.',
+            status: undefined,
+          }))
+          void loadConversations(session)
+        } else if (ev.event === 'error') {
+          sawTerminalEvent = true
+          updateAssistant(msg => ({
+            ...msg,
+            content: msg.content
+              ? `${msg.content}\n\n_Error: ${ev.data.message}_`
+              : `I couldn't complete that request: ${ev.data.message}`,
+            status: 'error',
+          }))
+        }
+      })
+
+      if (mountedRef.current && chatRequestIdRef.current === requestId && !sawTerminalEvent) {
+        updateAssistant(msg => ({ ...msg, status: 'stopped' }))
+      }
     } catch (error) {
-      if (!mountedRef.current) return
-      setMessages(old => [
-        ...old,
-        {
-          role: 'assistant',
-          content: `I couldn't complete that request: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        },
-      ])
+      if (!mountedRef.current || chatRequestIdRef.current !== requestId) return
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        updateAssistant(msg => ({ ...msg, status: 'stopped' }))
+        return
+      }
+      const message = error instanceof Error ? error.message : 'Unknown error'
+      updateAssistant(msg => ({
+        ...msg,
+        content: msg.content
+          ? `${msg.content}\n\n_Error: ${message}_`
+          : `I couldn't complete that request: ${message}`,
+        status: 'error',
+      }))
     } finally {
-      if (mountedRef.current) setBusy(false)
+      if (chatAbortRef.current === controller) {
+        chatAbortRef.current = null
+      }
+      if (mountedRef.current && chatRequestIdRef.current === requestId) {
+        setBusy(false)
+      }
     }
   }
 
@@ -902,8 +992,46 @@ export default function App() {
             )}
           </div>
         )}
-        <div className="messages">{messages.map((m,i)=><div className={`message ${m.role}`} key={i}><div className="avatar">{m.role==='assistant'?'G':'YOU'}</div><div><small>{m.role==='assistant'?'GHOST':'YOU'}</small><p>{m.content}</p></div></div>)}{busy && <div className="thinking">GHOST is thinking…</div>}</div>
-        <form className="composer" onSubmit={e => { e.preventDefault(); void send() }}><input value={text} disabled={!chatEnabled} onChange={e=>setText(e.target.value)} placeholder={composerPlaceholder} aria-label="Message GHOST"/><button type="submit" disabled={!chatEnabled || busy || !text.trim()} aria-label="Send message"><Send size={18}/></button></form>
+        <div className="messages">
+          {messages.map((m, i) => (
+            <div className={`message ${m.role}`} key={m.id || i}>
+              <div className="avatar">{m.role === 'assistant' ? 'G' : 'YOU'}</div>
+              <div className="messageBody">
+                <small className="messageMeta">
+                  <span>{m.role === 'assistant' ? 'GHOST' : 'YOU'}</span>
+                  {m.status === 'streaming' && <span className="msgBadge streaming">Streaming…</span>}
+                  {m.status === 'stopped' && <span className="msgBadge stopped">Generation stopped</span>}
+                  {m.status === 'error' && <span className="msgBadge error">Error</span>}
+                </small>
+                {m.content ? (
+                  <MarkdownMessage content={m.content} />
+                ) : m.status === 'streaming' ? (
+                  <p className="thinkingInline">Thinking…</p>
+                ) : (
+                  <p className="thinkingInline">Generation stopped before any text arrived.</p>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+        <form className="composer" onSubmit={e => { e.preventDefault(); if (!busy) void send() }}>
+          <input value={text} disabled={!chatEnabled} onChange={e => setText(e.target.value)} placeholder={composerPlaceholder} aria-label="Message GHOST"/>
+          {busy ? (
+            <button
+              type="button"
+              className="cancelBtn"
+              onClick={() => cancelGeneration(true)}
+              aria-label="Cancel generation"
+              title="Cancel generation"
+            >
+              <Square size={14}/>
+            </button>
+          ) : (
+            <button type="submit" disabled={!chatEnabled || !text.trim()} aria-label="Send message">
+              <Send size={18}/>
+            </button>
+          )}
+        </form>
       </section>
       <footer><Mic size={14}/> Voice and wake-word services are being added in the next milestone <span>·</span> {modelInfo}</footer>
     </section>

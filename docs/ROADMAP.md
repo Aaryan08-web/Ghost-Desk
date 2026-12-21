@@ -69,7 +69,8 @@ Verified with Python pytest (69 passed), Rust fmt/check/test (16 passed + ignore
 ## In progress: M4 — Complete Desktop Chat Experience
 
 - **M4.1 — Conversation Management & Persistent Chat History:** added `POST /api/conversations`, `PATCH /api/conversations/{conversation_id}`, and atomic `DELETE /api/conversations/{conversation_id}` (deleting messages then conversation inside one transaction, preserving foreign keys with no `ON DELETE CASCADE`), auto-title derivation on first `/api/chat` message without overwriting manual titles, and sidebar conversation history UI (New Chat, switch with stale-response cancellation, inline rename, inline delete confirmation, error handling).
-- **Remaining M4 stages:** streaming, cancel, markdown/code display, robust error states, and settings.
+- **M4.2 — Streaming Chat, Cancellation & Markdown:** added `POST /api/chat/stream` SSE endpoint (`start`, `delta`, `done`, `error`), `OllamaProvider.stream` and `OpenAIProvider.stream` via `ModelRouter.stream`, disconnect/cancellation propagation without persisting incomplete assistant responses, Cancel generation button, incremental UTF-8 SSE parser (`apps/desktop/src/streaming.ts`), and safe `react-markdown` + `remark-gfm` rendering with fenced code Copy Code buttons (`apps/desktop/src/MarkdownMessage.tsx`).
+- **Remaining M4 stage:** M4.3 settings and final chat polish.
 - **Exit criteria:** Multiple conversations persist across restarts and chat controls work reliably.
 
 ## Remaining milestones

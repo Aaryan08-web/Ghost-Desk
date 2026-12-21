@@ -186,6 +186,18 @@ GHOST stores conversations and messages in SQLite (`backend/app/core/database.py
   - `idx_conversations_updated_at_desc` on `conversations (updated_at DESC)`
 - **Adding a future migration:** write a function taking an open `sqlite3.Connection` (without calling `commit()`, `rollback()`, or setting `user_version`), append a `Migration(version=N, name="...", apply=fn)` entry to `MIGRATIONS` in `backend/app/core/database.py` with strictly ascending integer versions, and add a migration test starting from a populated version `N - 1` fixture.
 
+## Streaming chat & Markdown rendering (M4.2)
+
+- **Endpoint:** `POST /api/chat/stream` (protected by M3 Bearer auth; returns `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`). The legacy non-streaming `POST /api/chat` endpoint remains available for compatibility.
+- **SSE protocol (JSON-encoded event payloads, never contains tokens):**
+  - `start`: `{"conversation_id": "...", "provider": "local|cloud", "request_id": "..."}`
+  - `delta`: `{"text": "..."}`
+  - `done`: `{"conversation_id": "...", "provider": "local|cloud", "status": "completed"}`
+  - `error`: `{"message": "..."}` (safe error message only; no API keys, tokens, or stack traces)
+- **Provider streaming:** `OllamaProvider.stream` reads Ollama's newline-delimited JSON stream (`stream: true`) and closes the HTTP stream cleanly. `OpenAIProvider.stream` consumes OpenAI streaming chat completions (`stream: true`) and closes the stream in `finally`.
+- **Persistence & cancellation:** user messages are persisted and the SQLite connection is closed before model streaming begins (no transaction is held open during generation). Completed assistant responses are persisted and bump `updated_at`. On client disconnect, `AbortController` cancel, or provider error, generation stops, the provider stream is closed, no incomplete assistant message is persisted as completed, and the UI keeps already-received partial text visible with a `Generation stopped` badge.
+- **Markdown security:** messages render via `react-markdown` and `remark-gfm` with **no** `rehype-raw` and **no** `dangerouslySetInnerHTML`, safe external links (`rel="noopener noreferrer"`), scrollable tables, and fenced code blocks with language labels and a Copy Code button.
+
 ## Configure AI
 
 Copy `backend/.env.example` to `backend/.env` (created automatically by `scripts/install.ps1`) and adjust as needed:

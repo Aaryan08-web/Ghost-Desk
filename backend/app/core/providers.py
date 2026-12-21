@@ -1,29 +1,77 @@
 from abc import ABC, abstractmethod
+import asyncio
+from collections.abc import AsyncIterator
+import json
+
 import httpx
 from openai import AsyncOpenAI
+
 from app.core.config import Settings
+
 
 class ProviderError(RuntimeError):
     pass
+
 
 class ModelProvider(ABC):
     @abstractmethod
     async def generate(self, messages: list[dict[str, str]]) -> str:
         raise NotImplementedError
 
+    @abstractmethod
+    def stream(self, messages: list[dict[str, str]]) -> AsyncIterator[str]:
+        raise NotImplementedError
+
+
 class OpenAIProvider(ModelProvider):
     def __init__(self, settings: Settings):
         if not settings.openai_api_key:
             raise ProviderError("Cloud provider is not configured: OPENAI_API_KEY is missing.")
-        self.client = AsyncOpenAI(api_key=settings.openai_api_key, timeout=settings.request_timeout_seconds)
+        self.client = AsyncOpenAI(
+            api_key=settings.openai_api_key,
+            timeout=settings.request_timeout_seconds,
+        )
         self.model = settings.openai_model
 
     async def generate(self, messages: list[dict[str, str]]) -> str:
         try:
-            response = await self.client.chat.completions.create(model=self.model, messages=messages)
+            response = await self.client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+            )
             return response.choices[0].message.content or ""
         except Exception as exc:
             raise ProviderError(f"Cloud model request failed: {exc.__class__.__name__}") from exc
+
+    async def stream(self, messages: list[dict[str, str]]) -> AsyncIterator[str]:
+        response_stream = None
+        try:
+            response_stream = await self.client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                stream=True,
+            )
+            async for chunk in response_stream:
+                choices = getattr(chunk, "choices", None) or []
+                for choice in choices:
+                    delta = getattr(choice, "delta", None)
+                    content = getattr(delta, "content", None)
+                    if isinstance(content, str) and content:
+                        yield content
+        except asyncio.CancelledError:
+            raise
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError(f"Cloud model request failed: {exc.__class__.__name__}") from exc
+        finally:
+            if response_stream is not None:
+                close = getattr(response_stream, "close", None)
+                if callable(close):
+                    result = close()
+                    if asyncio.iscoroutine(result):
+                        await result
+
 
 class OllamaProvider(ModelProvider):
     def __init__(self, settings: Settings):
@@ -46,14 +94,74 @@ class OllamaProvider(ModelProvider):
                 f"Local model unavailable. Check Ollama is running and model '{self.model}' is installed."
             ) from exc
 
+    async def stream(self, messages: list[dict[str, str]]) -> AsyncIterator[str]:
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                async with client.stream(
+                    "POST",
+                    f"{self.base_url}/api/chat",
+                    json={"model": self.model, "messages": messages, "stream": True},
+                ) as response:
+                    response.raise_for_status()
+                    async for line in response.aiter_lines():
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        try:
+                            payload = json.loads(stripped)
+                        except ValueError as exc:
+                            raise ProviderError(
+                                "Local model returned malformed streaming data."
+                            ) from exc
+                        if not isinstance(payload, dict):
+                            raise ProviderError(
+                                "Local model returned malformed streaming data."
+                            )
+                        if payload.get("error"):
+                            raise ProviderError(
+                                "Local model reported an error during generation."
+                            )
+                        message = payload.get("message")
+                        if isinstance(message, dict):
+                            content = message.get("content")
+                            if isinstance(content, str) and content:
+                                yield content
+                        if payload.get("done") is True:
+                            break
+        except asyncio.CancelledError:
+            raise
+        except ProviderError:
+            raise
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ProviderError(
+                f"Local model unavailable. Check Ollama is running and model '{self.model}' is installed."
+            ) from exc
+
+
 class ModelRouter:
     def __init__(self, settings: Settings):
         self.settings = settings
 
-    async def generate(self, messages: list[dict[str, str]], provider: str | None = None) -> tuple[str, str]:
+    def resolve(self, provider: str | None = None) -> tuple[str, ModelProvider]:
         selected = (provider or self.settings.ghost_default_provider).lower()
         if selected == "local":
-            return await OllamaProvider(self.settings).generate(messages), "local"
+            return "local", OllamaProvider(self.settings)
         if selected == "cloud":
-            return await OpenAIProvider(self.settings).generate(messages), "cloud"
+            return "cloud", OpenAIProvider(self.settings)
         raise ProviderError("Provider must be either 'local' or 'cloud'.")
+
+    async def generate(
+        self,
+        messages: list[dict[str, str]],
+        provider: str | None = None,
+    ) -> tuple[str, str]:
+        selected, instance = self.resolve(provider)
+        return await instance.generate(messages), selected
+
+    def stream(
+        self,
+        messages: list[dict[str, str]],
+        provider: str | None = None,
+    ) -> tuple[str, AsyncIterator[str]]:
+        selected, instance = self.resolve(provider)
+        return selected, instance.stream(messages)
