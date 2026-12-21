@@ -169,6 +169,23 @@ Every `/api/*` endpoint — including `/api/health` — requires a per-launch `A
 - `TrustedHostMiddleware` restricts `Host` headers to `127.0.0.1` and `localhost`, and the auth middleware rejects non-preflight browser requests from disallowed `Origin` values with HTTP `403`. CORS preflight `OPTIONS` requests remain supported for configured origins and permit the `Authorization` header.
 - **Browser-only development:** production builds never embed a token. If running the React UI outside Tauri against a local backend during development, configure a temporary `VITE_DEV_API_TOKEN` in your shell matching the backend's `GHOST_API_TOKEN`.
 
+## Database reliability & migrations (M3.2)
+
+GHOST stores conversations and messages in SQLite (`backend/app/core/database.py`):
+
+- **Locations:**
+  - Development: `backend/data/ghost.db`
+  - Packaged (frozen): `%LOCALAPPDATA%\GHOST\data\ghost.db`
+  - Override (both modes, including tests): `DATABASE_PATH` environment variable
+- **Connection lifecycle:** `connect()` is a context manager that opens a fresh per-call connection (never shared across requests or threads), sets `sqlite3.Row`, configures `timeout` (5 s) and `PRAGMA busy_timeout` (5000 ms), commits active transactions on normal exit, rolls back on exception, and always closes the connection in `finally`.
+- **Foreign-key enforcement:** every connection runs and verifies `PRAGMA foreign_keys = ON` (raising if disabled). Existing `messages.conversation_id -> conversations.id` semantics are preserved with no implicit `ON DELETE CASCADE`.
+- **WAL mode:** `initialize_database()` activates and verifies `PRAGMA journal_mode = WAL` on an autocommit connection outside any transaction (kept separate from `connect()`). Never delete or copy `-wal`/`-shm` sidecar files independently of the main `.db` file while the database is in use.
+- **Versioned migrations:** schema versioning uses `PRAGMA user_version`. Each ordered migration runs atomically inside `BEGIN IMMEDIATE ... COMMIT` (rolled back on error). Databases with a `user_version` newer than the running build supports are rejected with `UnsupportedSchemaVersionError` without modifying the file or its journal mode.
+- **Query-aligned indexes:**
+  - `idx_messages_conversation_id_id` on `messages (conversation_id, id)`
+  - `idx_conversations_updated_at_desc` on `conversations (updated_at DESC)`
+- **Adding a future migration:** write a function taking an open `sqlite3.Connection` (without calling `commit()`, `rollback()`, or setting `user_version`), append a `Migration(version=N, name="...", apply=fn)` entry to `MIGRATIONS` in `backend/app/core/database.py` with strictly ascending integer versions, and add a migration test starting from a populated version `N - 1` fixture.
+
 ## Configure AI
 
 Copy `backend/.env.example` to `backend/.env` (created automatically by `scripts/install.ps1`) and adjust as needed:

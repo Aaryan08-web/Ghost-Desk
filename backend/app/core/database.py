@@ -1,26 +1,328 @@
-import sqlite3
+"""SQLite connection management, WAL configuration, and versioned migrations.
+
+Database locations:
+- Development: ``backend/data/ghost.db``
+- Packaged (frozen): ``%LOCALAPPDATA%\\GHOST\\data\\ghost.db``
+- Override: ``DATABASE_PATH`` environment variable
+
+Adding a future migration:
+1. Write a migration function accepting an open ``sqlite3.Connection`` (running
+   inside an explicit ``BEGIN IMMEDIATE`` transaction). Do not call ``commit()``,
+   ``rollback()``, or modify ``PRAGMA user_version`` inside the migration function.
+2. Append a new ``Migration(version=N, name="...", apply=fn)`` entry to
+   ``MIGRATIONS`` with strictly ascending integer version numbers.
+3. Prefer additive, data-preserving changes (do not drop/rename existing tables
+   or columns without an explicit data-migration step).
+4. Add a migration test using a fixture database at version ``N - 1`` containing
+   representative existing rows, and verify all records remain intact.
+"""
+
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+import sqlite3
+
 from app.core.config import get_settings
 
-def connect() -> sqlite3.Connection:
-    path = Path(get_settings().database_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path)
-    db.row_factory = sqlite3.Row
-    return db
+DEFAULT_CONNECT_TIMEOUT_SECONDS = 5.0
+DEFAULT_BUSY_TIMEOUT_MS = 5000
 
-def initialize_database() -> None:
-    with connect() as db:
-        db.execute('''CREATE TABLE IF NOT EXISTS conversations (
-            id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT 'New conversation',
+
+class DatabaseError(RuntimeError):
+    """Base error for GHOST SQLite lifecycle and migration failures."""
+
+
+class UnsupportedSchemaVersionError(DatabaseError):
+    """Raised when a database schema version is newer than this build supports."""
+
+
+class MigrationError(DatabaseError):
+    """Raised when a database migration fails and is rolled back."""
+
+
+@dataclass(frozen=True)
+class Migration:
+    """Single ordered, transactional SQLite schema migration."""
+
+    version: int
+    name: str
+    apply: Callable[[sqlite3.Connection], None]
+
+
+_REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
+    "conversations": frozenset({"id", "title", "created_at", "updated_at"}),
+    "messages": frozenset(
+        {"id", "conversation_id", "role", "content", "provider", "created_at"}
+    ),
+}
+
+
+def _table_columns(db: sqlite3.Connection, table_name: str) -> set[str]:
+    rows = db.execute(f"PRAGMA table_info({table_name})").fetchall()
+    return {str(row["name"]) for row in rows}
+
+
+def _apply_initial_schema_and_indexes(db: sqlite3.Connection) -> None:
+    """Migration 1: recognize/create legacy tables and add query-aligned indexes."""
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS conversations (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT 'New conversation',
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )''')
-        db.execute('''CREATE TABLE IF NOT EXISTS messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL,
+        )"""
+    )
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id TEXT NOT NULL,
             role TEXT NOT NULL CHECK(role IN ('user','assistant')),
-            content TEXT NOT NULL, provider TEXT,
+            content TEXT NOT NULL,
+            provider TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY(conversation_id) REFERENCES conversations(id)
-        )''')
-        db.commit()
+        )"""
+    )
+
+    for table_name, required in _REQUIRED_COLUMNS.items():
+        actual = _table_columns(db, table_name)
+        missing = sorted(required - actual)
+        if missing:
+            raise MigrationError(
+                f"Existing table '{table_name}' is missing required columns: {', '.join(missing)}"
+            )
+
+    # Matches:
+    # - SELECT ... FROM messages WHERE conversation_id=? ORDER BY id
+    # - SELECT ... FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT 20
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_messages_conversation_id_id
+        ON messages (conversation_id, id)"""
+    )
+    # Matches:
+    # - SELECT ... FROM conversations ORDER BY updated_at DESC
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_conversations_updated_at_desc
+        ON conversations (updated_at DESC)"""
+    )
+
+
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(
+        version=1,
+        name="initial_schema_and_indexes",
+        apply=_apply_initial_schema_and_indexes,
+    ),
+)
+
+
+def _resolve_db_path(db_path: Path | str | None) -> Path:
+    if db_path is not None:
+        return Path(db_path)
+    return Path(get_settings().database_path)
+
+
+def _validate_migrations(migrations: Sequence[Migration]) -> int:
+    previous_version = 0
+    for migration in migrations:
+        if migration.version <= previous_version:
+            raise MigrationError(
+                f"Migrations must have strictly ascending positive versions "
+                f"(got {migration.version} after {previous_version})."
+            )
+        previous_version = migration.version
+    return previous_version
+
+
+def get_schema_version(db: sqlite3.Connection) -> int:
+    """Return the database's ``PRAGMA user_version`` integer."""
+    row = db.execute("PRAGMA user_version").fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def get_journal_mode(db: sqlite3.Connection) -> str:
+    """Return the database's active ``PRAGMA journal_mode`` in lowercase."""
+    row = db.execute("PRAGMA journal_mode").fetchone()
+    return str(row[0]).lower() if row is not None else ""
+
+
+def _open_connection(
+    path: Path,
+    *,
+    timeout: float,
+    busy_timeout_ms: int,
+    isolation_level: str | None,
+) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(
+        path,
+        timeout=timeout,
+        isolation_level=isolation_level,
+    )
+    try:
+        db.row_factory = sqlite3.Row
+        db.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
+        db.execute("PRAGMA foreign_keys = ON")
+        fk_row = db.execute("PRAGMA foreign_keys").fetchone()
+        if fk_row is None or int(fk_row[0]) != 1:
+            raise DatabaseError("SQLite foreign_keys enforcement could not be enabled.")
+        return db
+    except Exception:
+        db.close()
+        raise
+
+
+@contextmanager
+def connect(
+    db_path: Path | str | None = None,
+    *,
+    timeout: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
+    busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
+) -> Iterator[sqlite3.Connection]:
+    """Open a per-call SQLite connection with explicit lifecycle management.
+
+    Applies ``sqlite3.Row``, ``busy_timeout``, and verified ``foreign_keys = ON``
+    on every connection. Commits any active transaction on normal exit, rolls back
+    on exception, and always closes the connection in ``finally``.
+
+    WAL mode is intentionally managed separately during ``initialize_database()``.
+    """
+    path = _resolve_db_path(db_path)
+    db = _open_connection(
+        path,
+        timeout=timeout,
+        busy_timeout_ms=busy_timeout_ms,
+        isolation_level="",
+    )
+    try:
+        yield db
+        if db.in_transaction:
+            db.commit()
+    except BaseException:
+        if db.in_transaction:
+            db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def enable_wal_mode(
+    db_path: Path | str | None = None,
+    *,
+    timeout: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
+    busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
+) -> str:
+    """Activate and verify ``PRAGMA journal_mode = WAL`` outside any transaction."""
+    path = _resolve_db_path(db_path)
+    db = _open_connection(
+        path,
+        timeout=timeout,
+        busy_timeout_ms=busy_timeout_ms,
+        isolation_level=None,
+    )
+    try:
+        current_mode = get_journal_mode(db)
+        if current_mode != "wal":
+            row = db.execute("PRAGMA journal_mode = WAL").fetchone()
+            current_mode = str(row[0]).lower() if row is not None else ""
+        if current_mode != "wal":
+            raise DatabaseError(
+                f"Expected SQLite journal_mode 'wal', got '{current_mode}'."
+            )
+        return current_mode
+    finally:
+        db.close()
+
+
+def run_migrations(
+    db_path: Path | str | None = None,
+    *,
+    migrations: Sequence[Migration] = MIGRATIONS,
+    timeout: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
+    busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
+) -> int:
+    """Run pending ordered migrations transactionally using ``PRAGMA user_version``.
+
+    Rejects databases whose ``user_version`` is newer than the highest supported
+    migration version without modifying them.
+    """
+    latest_version = _validate_migrations(migrations)
+    path = _resolve_db_path(db_path)
+    db = _open_connection(
+        path,
+        timeout=timeout,
+        busy_timeout_ms=busy_timeout_ms,
+        isolation_level=None,
+    )
+    try:
+        current_version = get_schema_version(db)
+        if current_version > latest_version:
+            raise UnsupportedSchemaVersionError(
+                f"Database schema version {current_version} is newer than "
+                f"supported version {latest_version}."
+            )
+
+        for migration in migrations:
+            if migration.version <= current_version:
+                continue
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                migration.apply(db)
+                db.execute(f"PRAGMA user_version = {int(migration.version)}")
+                db.execute("COMMIT")
+            except Exception as exc:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                if isinstance(exc, MigrationError):
+                    raise
+                raise MigrationError(
+                    f"Migration v{migration.version} ({migration.name}) failed: {exc}"
+                ) from exc
+            current_version = migration.version
+
+        return current_version
+    finally:
+        db.close()
+
+
+def initialize_database(
+    db_path: Path | str | None = None,
+    *,
+    migrations: Sequence[Migration] = MIGRATIONS,
+    timeout: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
+    busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
+) -> int:
+    """Initialize SQLite storage: guard version, enable WAL, and run migrations.
+
+    Checks schema version before mutating ``journal_mode`` so a database created
+    by a newer GHOST build is never modified when rejected.
+    """
+    latest_version = _validate_migrations(migrations)
+    path = _resolve_db_path(db_path)
+
+    # Pre-flight version check without altering journal_mode on unsupported DBs.
+    if path.exists():
+        check_db = _open_connection(
+            path,
+            timeout=timeout,
+            busy_timeout_ms=busy_timeout_ms,
+            isolation_level=None,
+        )
+        try:
+            current_version = get_schema_version(check_db)
+            if current_version > latest_version:
+                raise UnsupportedSchemaVersionError(
+                    f"Database schema version {current_version} is newer than "
+                    f"supported version {latest_version}."
+                )
+        finally:
+            check_db.close()
+
+    enable_wal_mode(path, timeout=timeout, busy_timeout_ms=busy_timeout_ms)
+    return run_migrations(
+        path,
+        migrations=migrations,
+        timeout=timeout,
+        busy_timeout_ms=busy_timeout_ms,
+    )
