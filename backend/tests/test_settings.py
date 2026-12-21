@@ -297,3 +297,38 @@ def test_saved_settings_apply_to_subsequent_chat_request(settings_env) -> None:
 
     assert resp.status_code == 200
     assert captured_models == ["custom-local:3b"]
+
+
+def test_validation_errors_never_echo_submitted_api_keys(settings_env) -> None:
+    client, _, _ = settings_env
+
+    # 1. Key containing whitespace
+    whitespace_key = "sk-dummy-secret-with whitespace-12345"
+    resp_ws = client.put(
+        "/api/settings/cloud-credentials",
+        json={"api_key": whitespace_key},
+        headers=_bearer(),
+    )
+    assert resp_ws.status_code == 422
+    assert whitespace_key not in resp_ws.text
+    assert "whitespace" in resp_ws.text.lower()
+    errors_ws = resp_ws.json()["detail"]
+    assert isinstance(errors_ws, list) and len(errors_ws) >= 1
+    assert "input" not in errors_ws[0]
+    assert "loc" in errors_ws[0] and "msg" in errors_ws[0] and "type" in errors_ws[0]
+
+    # 2. Oversized key
+    oversized_key = "sk-dummy-oversized-" + ("Z" * 520)
+    resp_big = client.put(
+        "/api/settings/cloud-credentials",
+        json={"api_key": oversized_key},
+        headers=_bearer(),
+    )
+    assert resp_big.status_code == 422
+    assert oversized_key not in resp_big.text
+    assert "Z" * 50 not in resp_big.text
+    errors_big = resp_big.json()["detail"]
+    assert isinstance(errors_big, list) and len(errors_big) >= 1
+    assert "input" not in errors_big[0]
+    assert "512" in errors_big[0]["msg"]
+    assert "loc" in errors_big[0] and "type" in errors_big[0]

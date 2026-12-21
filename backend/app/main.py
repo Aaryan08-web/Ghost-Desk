@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 import os
 import sys
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -48,6 +49,23 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(
+    request: Request,
+    exc: RequestValidationError,
+) -> JSONResponse:
+    """Return 422 validation errors without echoing submitted request-body values."""
+    sanitized_errors = [
+        {
+            "type": str(err.get("type", "validation_error")),
+            "loc": list(err.get("loc", ())),
+            "msg": str(err.get("msg", "Invalid input.")),
+        }
+        for err in exc.errors()
+    ]
+    return JSONResponse(status_code=422, content={"detail": sanitized_errors})
 
 
 @app.exception_handler(Exception)

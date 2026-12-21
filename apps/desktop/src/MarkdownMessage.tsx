@@ -3,18 +3,28 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { Check, Copy } from 'lucide-react'
 
+export async function copyCodeToClipboard(
+  code: string,
+  clipboard: Pick<Clipboard, 'writeText'> | undefined = globalThis.navigator?.clipboard,
+): Promise<'copied' | 'failed'> {
+  if (!clipboard || typeof clipboard.writeText !== 'function') {
+    return 'failed'
+  }
+  try {
+    await clipboard.writeText(code)
+    return 'copied'
+  } catch {
+    return 'failed'
+  }
+}
+
 function CodeBlock({ language, code }: { language: string; code: string }) {
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle')
 
   async function handleCopy() {
-    try {
-      await navigator.clipboard.writeText(code)
-      setCopyState('copied')
-      window.setTimeout(() => setCopyState('idle'), 1800)
-    } catch {
-      setCopyState('failed')
-      window.setTimeout(() => setCopyState('idle'), 2200)
-    }
+    const result = await copyCodeToClipboard(code)
+    setCopyState(result)
+    window.setTimeout(() => setCopyState('idle'), result === 'copied' ? 1800 : 2200)
   }
 
   const label =
