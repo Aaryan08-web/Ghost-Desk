@@ -119,9 +119,16 @@ try {
 }
 ```
 
-Expected result: exit code `0` with no errors or warnings when `apps/desktop/src-tauri/resources/ghost-backend.exe` is present (requires cached crates from prior setup/build; omit `--offline` if crates have not been downloaded yet).
+Expected result: exit code `0` with no errors or warnings (requires cached crates from prior setup/build; omit `--offline` if crates have not been downloaded yet). Development builds and `cargo check` use `apps/desktop/src-tauri/tauri.conf.json` and do **not** require `ghost-backend.exe`.
 
-> **Known clean-checkout limitation (tracked for M2):** `apps/desktop/src-tauri/tauri.conf.json` currently declares `bundle.resources` pointing to `resources/ghost-backend.exe`, which is gitignored and produced only by `scripts/build-backend.ps1`. On a fresh clone without that file, `cargo check` exits `101` during `tauri-build` with `resource path 'resources\ghost-backend.exe' doesn't exist`. Do not commit `ghost-backend.exe`; separating dev and release packaging configuration is scheduled for M2.
+## Release packaging configuration (not yet verified on a clean machine)
+
+Release-only bundling resources (`resources/ghost-backend.exe`) live in `apps/desktop/src-tauri/tauri.release.conf.json` rather than the base `tauri.conf.json`.
+
+- **Development (`.\scripts\run.ps1` / `cargo check`):** uses `apps/desktop/src-tauri/tauri.conf.json` only and launches the backend from `backend/.venv`. No PyInstaller executable is required.
+- **Release build (`.\scripts\build.ps1`):** runs `.\scripts\build-backend.ps1` to generate `apps/desktop/src-tauri/resources/ghost-backend.exe`, then runs `npx tauri build --config src-tauri/tauri.release.conf.json` to merge the release-only `bundle.resources` mapping.
+
+`ghost-backend.exe` is gitignored and must never be committed. Full release packaging and clean-machine installer testing remain scheduled for later milestones.
 
 ## Configure AI
 
