@@ -417,21 +417,47 @@ async def discover_ollama_runtime(
             "running_models": [],
         }
 
-    # Check primary reachability from tags/version.
-    if isinstance(tags_resp, httpx.TimeoutException) and isinstance(
-        version_resp, httpx.TimeoutException
-    ):
-        return {
-            "available": False,
-            "base_url": clean_url,
-            "configured_model": configured_model,
-            "status": "timeout",
-            "message": "Timed out connecting to Ollama.",
-            "version": None,
-            "installed_models": [],
-            "running_models": [],
-        }
-    if isinstance(tags_resp, Exception) and isinstance(version_resp, Exception):
+    version_code = (
+        None if isinstance(version_resp, BaseException) else getattr(version_resp, "status_code", None)
+    )
+    tags_code = (
+        None if isinstance(tags_resp, BaseException) else getattr(tags_resp, "status_code", None)
+    )
+    ps_code = (
+        None if isinstance(ps_resp, BaseException) else getattr(ps_resp, "status_code", None)
+    )
+
+    version_ok = version_code == 200
+    tags_ok = tags_code == 200
+    ps_ok = ps_code == 200
+
+    # Only HTTP 200 from /api/tags or /api/version proves Ollama is reachable and healthy.
+    if not version_ok and not tags_ok:
+        if isinstance(tags_resp, httpx.TimeoutException) and isinstance(
+            version_resp, httpx.TimeoutException
+        ):
+            return {
+                "available": False,
+                "base_url": clean_url,
+                "configured_model": configured_model,
+                "status": "timeout",
+                "message": "Timed out connecting to Ollama.",
+                "version": None,
+                "installed_models": [],
+                "running_models": [],
+            }
+        http_code = tags_code if tags_code is not None else version_code
+        if http_code is not None:
+            return {
+                "available": False,
+                "base_url": clean_url,
+                "configured_model": configured_model,
+                "status": "http_error",
+                "message": f"Ollama endpoint returned HTTP {http_code}.",
+                "version": None,
+                "installed_models": [],
+                "running_models": [],
+            }
         return {
             "available": False,
             "base_url": clean_url,
@@ -444,7 +470,7 @@ async def discover_ollama_runtime(
         }
 
     version: str | None = None
-    if not isinstance(version_resp, BaseException) and getattr(version_resp, "status_code", None) == 200:
+    if version_ok:
         try:
             ver_payload = version_resp.json()
             if isinstance(ver_payload, dict) and ver_payload.get("version"):
@@ -453,24 +479,34 @@ async def discover_ollama_runtime(
             version = None
 
     installed_models: list[dict[str, Any]] = []
-    if not isinstance(tags_resp, BaseException) and getattr(tags_resp, "status_code", None) == 200:
+    if tags_ok:
         try:
             installed_models = _extract_installed_models(tags_resp.json())
         except ValueError:
             installed_models = []
 
     running_models: list[dict[str, Any]] = []
-    if not isinstance(ps_resp, BaseException) and getattr(ps_resp, "status_code", None) == 200:
+    ps_status = "ok"
+    if ps_ok:
         try:
             running_models = _extract_running_models(ps_resp.json())
         except ValueError:
             running_models = []
+            ps_status = "parse_error"
+    elif ps_code is not None:
+        ps_status = "http_error"
+    elif isinstance(ps_resp, httpx.TimeoutException):
+        ps_status = "timeout"
+    else:
+        ps_status = "unavailable"
 
+    status_label = "connected" if tags_ok and ps_ok else "partial"
     return {
         "available": True,
         "base_url": clean_url,
         "configured_model": configured_model,
-        "status": "connected",
+        "status": status_label,
+        "ps_status": ps_status,
         "message": None,
         "version": version,
         "installed_models": installed_models,

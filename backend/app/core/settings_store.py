@@ -21,6 +21,7 @@ _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 SETTING_DEFAULT_PROVIDER = "default_provider"
 SETTING_OLLAMA_BASE_URL = "ollama_base_url"
 SETTING_OLLAMA_MODEL = "ollama_model"
+SETTING_OPENAI_BASE_URL = "openai_base_url"
 SETTING_OPENAI_MODEL = "openai_model"
 
 ALLOWED_SETTING_KEYS = frozenset(
@@ -28,6 +29,7 @@ ALLOWED_SETTING_KEYS = frozenset(
         SETTING_DEFAULT_PROVIDER,
         SETTING_OLLAMA_BASE_URL,
         SETTING_OLLAMA_MODEL,
+        SETTING_OPENAI_BASE_URL,
         SETTING_OPENAI_MODEL,
     }
 )
@@ -40,20 +42,28 @@ def validate_provider(value: str) -> str:
     return cleaned
 
 
-def validate_ollama_base_url(value: str) -> str:
+def _validate_http_base_url(value: str, label: str) -> str:
     cleaned = value.strip()
     if not cleaned:
-        raise ValueError("Ollama base URL must not be empty.")
+        raise ValueError(f"{label} must not be empty.")
     parsed = urlparse(cleaned)
     if parsed.scheme not in ("http", "https"):
-        raise ValueError("Ollama base URL must start with http:// or https://.")
+        raise ValueError(f"{label} must start with http:// or https://.")
     if not parsed.netloc or not parsed.hostname:
-        raise ValueError("Ollama base URL must include a valid host.")
+        raise ValueError(f"{label} must include a valid host.")
     if parsed.username or parsed.password:
-        raise ValueError("Ollama base URL must not contain embedded credentials.")
+        raise ValueError(f"{label} must not contain embedded credentials.")
     if parsed.query or parsed.fragment:
-        raise ValueError("Ollama base URL must not contain query parameters or fragments.")
+        raise ValueError(f"{label} must not contain query parameters or fragments.")
     return cleaned.rstrip("/")
+
+
+def validate_ollama_base_url(value: str) -> str:
+    return _validate_http_base_url(value, "Ollama base URL")
+
+
+def validate_openai_base_url(value: str) -> str:
+    return _validate_http_base_url(value, "OpenAI-compatible base URL")
 
 
 def validate_model_name(value: str, field_label: str) -> str:
@@ -165,6 +175,8 @@ def load_effective_settings(
         updates["ollama_base_url"] = prefs[SETTING_OLLAMA_BASE_URL]
     if SETTING_OLLAMA_MODEL in prefs:
         updates["ollama_model"] = prefs[SETTING_OLLAMA_MODEL]
+    if SETTING_OPENAI_BASE_URL in prefs:
+        updates["openai_base_url"] = prefs[SETTING_OPENAI_BASE_URL]
     if SETTING_OPENAI_MODEL in prefs:
         updates["openai_model"] = prefs[SETTING_OPENAI_MODEL]
     return base_settings.model_copy(update=updates)
@@ -191,6 +203,7 @@ def build_public_settings_snapshot(
         "default_provider": effective.ghost_default_provider,
         "ollama_base_url": effective.ollama_base_url,
         "ollama_model": effective.ollama_model,
+        "openai_base_url": effective.openai_base_url,
         "openai_model": effective.openai_model,
         "cloud_configured": bool(effective.openai_api_key),
         "cloud_key_source": key_source,
@@ -200,6 +213,7 @@ def build_public_settings_snapshot(
             "default_provider": base_settings.ghost_default_provider,
             "ollama_base_url": base_settings.ollama_base_url,
             "ollama_model": base_settings.ollama_model,
+            "openai_base_url": base_settings.openai_base_url,
             "openai_model": base_settings.openai_model,
         },
     }

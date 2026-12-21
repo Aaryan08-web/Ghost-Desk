@@ -18,12 +18,19 @@ from app.core.credentials import (
 )
 from app.core.database import connect
 from app.core.logging import get_logger
-from app.core.providers import ModelRouter, ProviderError
+from app.core.providers import (
+    ModelRouter,
+    ProviderError,
+    build_httpx_timeout,
+    classify_ollama_http_status,
+    classify_openai_error,
+)
 from app.core.resource_monitor import collect_runtime_diagnostics
 from app.core.settings_store import (
     SETTING_DEFAULT_PROVIDER,
     SETTING_OLLAMA_BASE_URL,
     SETTING_OLLAMA_MODEL,
+    SETTING_OPENAI_BASE_URL,
     SETTING_OPENAI_MODEL,
     build_public_settings_snapshot,
     load_effective_settings,
@@ -32,6 +39,7 @@ from app.core.settings_store import (
     validate_api_key,
     validate_model_name,
     validate_ollama_base_url,
+    validate_openai_base_url,
     validate_provider,
 )
 
@@ -229,6 +237,7 @@ class UpdateSettingsRequest(BaseModel):
     default_provider: str | None = None
     ollama_base_url: str | None = None
     ollama_model: str | None = None
+    openai_base_url: str | None = None
     openai_model: str | None = None
 
     @field_validator("default_provider")
@@ -245,6 +254,11 @@ class UpdateSettingsRequest(BaseModel):
     @classmethod
     def _val_ollama_model(cls, value: str | None) -> str | None:
         return None if value is None else validate_model_name(value, "Ollama model")
+
+    @field_validator("openai_base_url")
+    @classmethod
+    def _val_openai_url(cls, value: str | None) -> str | None:
+        return None if value is None else validate_openai_base_url(value)
 
     @field_validator("openai_model")
     @classmethod
@@ -265,6 +279,7 @@ class TestProviderRequest(BaseModel):
     provider: str
     ollama_base_url: str | None = None
     ollama_model: str | None = None
+    openai_base_url: str | None = None
     openai_model: str | None = None
 
     @field_validator("provider")
@@ -281,6 +296,11 @@ class TestProviderRequest(BaseModel):
     @classmethod
     def _val_ollama_model(cls, value: str | None) -> str | None:
         return None if value is None else validate_model_name(value, "Ollama model")
+
+    @field_validator("openai_base_url")
+    @classmethod
+    def _val_openai_url(cls, value: str | None) -> str | None:
+        return None if value is None else validate_openai_base_url(value)
 
     @field_validator("openai_model")
     @classmethod
@@ -331,6 +351,8 @@ async def patch_app_settings(request: UpdateSettingsRequest):
         updates[SETTING_OLLAMA_BASE_URL] = request.ollama_base_url
     if request.ollama_model is not None:
         updates[SETTING_OLLAMA_MODEL] = request.ollama_model
+    if request.openai_base_url is not None:
+        updates[SETTING_OPENAI_BASE_URL] = request.openai_base_url
     if request.openai_model is not None:
         updates[SETTING_OPENAI_MODEL] = request.openai_model
     update_saved_preferences(updates)
@@ -381,13 +403,27 @@ async def delete_cloud_credentials():
 async def test_provider_connection(request: TestProviderRequest):
     effective = load_effective_settings()
 
+    probe_timeout = build_httpx_timeout(
+        min(PROVIDER_TEST_TIMEOUT_SECONDS, effective.connect_timeout_seconds),
+        PROVIDER_TEST_TIMEOUT_SECONDS,
+    )
+
     if request.provider == "local":
         base_url = (request.ollama_base_url or effective.ollama_base_url).rstrip("/")
         target_model = request.ollama_model or effective.ollama_model
         try:
-            async with httpx.AsyncClient(timeout=PROVIDER_TEST_TIMEOUT_SECONDS) as client:
+            async with httpx.AsyncClient(timeout=probe_timeout) as client:
                 response = await client.get(f"{base_url}/api/tags")
-                response.raise_for_status()
+                if response.status_code != 200:
+                    mapped = classify_ollama_http_status(response.status_code, target_model)
+                    return {
+                        "ok": False,
+                        "provider": "local",
+                        "status": mapped.category,
+                        "message": str(mapped),
+                        "models": [],
+                        "model_available": False,
+                    }
                 payload = response.json()
         except httpx.TimeoutException:
             return {
@@ -455,10 +491,12 @@ async def test_provider_connection(request: TestProviderRequest):
             "model_available": False,
         }
 
+    target_base_url = (request.openai_base_url or effective.openai_base_url).rstrip("/")
     target_model = request.openai_model or effective.openai_model
     client = AsyncOpenAI(
         api_key=effective.openai_api_key,
-        timeout=PROVIDER_TEST_TIMEOUT_SECONDS,
+        base_url=target_base_url,
+        timeout=probe_timeout,
     )
     try:
         response = await client.models.list()
@@ -469,29 +507,20 @@ async def test_provider_connection(request: TestProviderRequest):
             "provider": "cloud",
             "status": "connected" if available else "model_unverified",
             "message": (
-                f"Connected to OpenAI. Model '{target_model}' is accessible."
+                f"Connected to cloud endpoint. Model '{target_model}' is accessible."
                 if available
-                else f"Connected to OpenAI, but model '{target_model}' was not listed."
+                else f"Connected to cloud endpoint, but model '{target_model}' was not listed."
             ),
             "models": model_ids[:50],
             "model_available": available,
         }
     except Exception as exc:
-        err_name = exc.__class__.__name__
-        if "Authentication" in err_name or "Permission" in err_name:
-            msg = "OpenAI rejected the configured API key. Update or remove it in Settings."
-            status_code = "invalid_key"
-        elif "Timeout" in err_name:
-            msg = "Timed out contacting OpenAI. Check network connectivity."
-            status_code = "timeout"
-        else:
-            msg = f"Cloud provider check failed ({err_name})."
-            status_code = "error"
+        mapped = classify_openai_error(exc)
         return {
             "ok": False,
             "provider": "cloud",
-            "status": status_code,
-            "message": msg,
+            "status": mapped.category,
+            "message": str(mapped),
             "models": [],
             "model_available": False,
         }
@@ -597,7 +626,10 @@ async def chat_stream(request: ChatRequest, http_request: Request):
             cancelled = True
             raise
         except ProviderError as exc:
-            yield format_sse_event("error", {"message": str(exc)})
+            yield format_sse_event(
+                "error",
+                {"message": str(exc), "category": exc.category},
+            )
         except Exception as exc:
             logger.error("chat_stream_error error_type=%s", exc.__class__.__name__)
             yield format_sse_event(

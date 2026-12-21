@@ -207,6 +207,47 @@ def test_ollama_runtime_discovery_connected_and_failures() -> None:
     assert timed_out["available"] is False
     assert timed_out["status"] == "timeout"
 
+    # Non-200 HTTP responses must NOT report available=True.
+    for code in (401, 403, 404, 500):
+        class _HttpErrClient:
+            async def get(self, url: str):
+                return _FakeResp(code, {"error": "secret-body-must-not-leak"})
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        with patch("app.core.resource_monitor.httpx.AsyncClient", return_value=_HttpErrClient()):
+            err_res = asyncio.run(discover_ollama_runtime("http://127.0.0.1:11434", "qwen2.5:3b"))
+        assert err_res["available"] is False
+        assert err_res["status"] == "http_error"
+        assert "secret-body-must-not-leak" not in str(err_res)
+
+    # /api/ps failure must NOT mark an otherwise reachable Ollama service as unavailable.
+    class _PartialClient:
+        async def get(self, url: str):
+            if url.endswith("/api/version"):
+                return _FakeResp(200, {"version": "0.40.25"})
+            if url.endswith("/api/tags"):
+                return _FakeResp(200, {"models": [{"name": "qwen2.5:3b", "size": 100}]})
+            return _FakeResp(500, {"error": "ps unavailable"})
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    with patch("app.core.resource_monitor.httpx.AsyncClient", return_value=_PartialClient()):
+        partial = asyncio.run(discover_ollama_runtime("http://127.0.0.1:11434", "qwen2.5:3b"))
+    assert partial["available"] is True
+    assert partial["status"] == "partial"
+    assert partial["ps_status"] == "http_error"
+    assert [m["name"] for m in partial["installed_models"]] == ["qwen2.5:3b"]
+    assert partial["running_models"] == []
+
 
 def test_runtime_diagnostics_endpoint_auth_schema_and_read_only(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path

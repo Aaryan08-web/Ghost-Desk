@@ -180,6 +180,8 @@ def test_provider_connection_tests_local_and_cloud(settings_env) -> None:
 
     # Local connected + model available
     class _FakeHttpResponse:
+        status_code = 200
+
         def __init__(self, payload: dict) -> None:
             self._payload = payload
 

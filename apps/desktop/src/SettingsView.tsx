@@ -22,6 +22,7 @@ export type SettingsSnapshot = {
   default_provider: 'local' | 'cloud'
   ollama_base_url: string
   ollama_model: string
+  openai_base_url: string
   openai_model: string
   cloud_configured: boolean
   cloud_key_source: 'none' | 'credential_manager' | 'env'
@@ -31,6 +32,7 @@ export type SettingsSnapshot = {
     default_provider: 'local' | 'cloud'
     ollama_base_url: string
     ollama_model: string
+    openai_base_url: string
     openai_model: string
   }
 }
@@ -159,6 +161,7 @@ export function SettingsView({
   const [defaultProvider, setDefaultProvider] = useState<'local' | 'cloud'>('local')
   const [ollamaUrl, setOllamaUrl] = useState('http://127.0.0.1:11434')
   const [ollamaModel, setOllamaModel] = useState('qwen2.5:3b')
+  const [openaiBaseUrl, setOpenaiBaseUrl] = useState('https://api.openai.com/v1')
   const [openaiModel, setOpenaiModel] = useState('gpt-4.1-mini')
 
   const [apiKeyInput, setApiKeyInput] = useState('')
@@ -182,6 +185,7 @@ export function SettingsView({
     setDefaultProvider(data.default_provider)
     setOllamaUrl(data.ollama_base_url)
     setOllamaModel(data.ollama_model)
+    setOpenaiBaseUrl(data.openai_base_url || 'https://api.openai.com/v1')
     setOpenaiModel(data.openai_model)
   }, [])
 
@@ -251,6 +255,7 @@ export function SettingsView({
           default_provider: defaultProvider,
           ollama_base_url: ollamaUrl.trim(),
           ollama_model: ollamaModel.trim(),
+          openai_base_url: openaiBaseUrl.trim(),
           openai_model: openaiModel.trim(),
         }),
       })
@@ -347,6 +352,7 @@ export function SettingsView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           provider: 'cloud',
+          openai_base_url: openaiBaseUrl.trim(),
           openai_model: openaiModel.trim(),
         }),
       })
@@ -435,6 +441,7 @@ export function SettingsView({
     && (defaultProvider !== snapshot.default_provider
       || ollamaUrl.trim() !== snapshot.ollama_base_url
       || ollamaModel.trim() !== snapshot.ollama_model
+      || openaiBaseUrl.trim() !== snapshot.openai_base_url
       || openaiModel.trim() !== snapshot.openai_model)
 
   const keySourceLabel = snapshot?.cloud_configured
@@ -618,6 +625,16 @@ export function SettingsView({
               <div><small>OS Secure Storage</small><b>{snapshot?.credential_storage_available ? 'Available' : 'Unavailable'}</b></div>
             </div>
             <label className="settingsField">
+              <span>OpenAI-Compatible Base URL</span>
+              <input
+                type="url"
+                value={openaiBaseUrl}
+                disabled={!apiToken || saving}
+                onChange={e => setOpenaiBaseUrl(e.target.value)}
+                placeholder="https://api.openai.com/v1"
+              />
+            </label>
+            <label className="settingsField">
               <span>OpenAI Model</span>
               <input
                 type="text"
@@ -647,6 +664,14 @@ export function SettingsView({
               </button>
               <button type="button" className="settingsBtn" disabled={!apiToken || saving || !dirty} onClick={() => { void handleSave() }}>
                 <Save size={13}/> Save Model
+              </button>
+              <button
+                type="button"
+                className="settingsBtn"
+                disabled={!apiToken || saving || openaiBaseUrl.trim() === (snapshot?.defaults.openai_base_url ?? 'https://api.openai.com/v1')}
+                onClick={() => setOpenaiBaseUrl(snapshot?.defaults.openai_base_url ?? 'https://api.openai.com/v1')}
+              >
+                <RotateCcw size={13}/> Default URL
               </button>
               <button type="button" className="settingsBtn" disabled={!apiToken || cloudTesting} onClick={() => { void handleTestCloud() }}>
                 <RefreshCw size={13}/> {cloudTesting ? 'Testing…' : 'Test Cloud Connection'}

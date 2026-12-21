@@ -110,10 +110,12 @@ class Settings(BaseSettings):
     )
     ghost_default_provider: str = "local"
     openai_api_key: str = ""
+    openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-4.1-mini"
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen2.5:3b"
-    request_timeout_seconds: float = 90.0
+    connect_timeout_seconds: float = Field(default=10.0, gt=0.0, le=60.0)
+    request_timeout_seconds: float = Field(default=90.0, gt=0.0, le=600.0)
 
     model_config = SettingsConfigDict(
         env_file_encoding="utf-8",

@@ -162,7 +162,10 @@ def test_stream_provider_error_does_not_persist_partial_assistant(isolated_clien
     assert events[0][0] == "start"
     conv_id = events[0][1]["conversation_id"]
     assert events[1] == ("delta", {"text": "Partial "})
-    assert events[2] == ("error", {"message": "Local model unavailable."})
+    assert events[2] == (
+        "error",
+        {"message": "Local model unavailable.", "category": "provider_error"},
+    )
 
     with connect(db_path) as db:
         msgs = db.execute(

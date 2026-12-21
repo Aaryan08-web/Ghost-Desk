@@ -77,7 +77,8 @@ Completed on `main` (M4.1, M4.2, and M4.3).
 ## In progress: M5 — Hybrid AI Runtime & Resource Manager
 
 - **M5.1 — Hardware Discovery & Runtime Resource Diagnostics (Complete):** added `backend/app/core/resource_monitor.py`, authenticated read-only `GET /api/runtime/diagnostics`, and the **Hardware & Runtime Resources** panel in **Settings → Connection & Diagnostics** (`Refresh Resources`, CPU/RAM/GPU/Ollama installed vs. running model visibility).
-- **Planned stages:** M5.2, M5.3, and M5.4 (provider routing hardening, Ollama context & keep-alive controls, resource-aware model loading/unloading).
+- **M5.2 — Provider Runtime Reliability & Endpoint Configuration (Complete):** fixed M5.1 Ollama diagnostic non-200 handling (`status: "http_error"` / `"partial"` for `/api/ps` failures), added explicit categorized error handling for Ollama and OpenAI (`openai 2.54.0` exceptions), split `connect_timeout_seconds` (`10s`) vs. `request_timeout_seconds` (`90s`) via `httpx.Timeout`, added validated non-secret `openai_base_url` (default `https://api.openai.com/v1`) across config/settings/provider tests/UI, and verified strict explicit provider routing with no silent local-to-cloud fallback.
+- **Planned stages:** M5.3 (Ollama context & keep-alive controls) and M5.4 (resource-aware model loading/unloading).
 
 ### M5 — Hybrid AI Runtime & Resource Manager
 - Improve local/cloud provider routing, compatible base URLs, timeouts, model discovery, and error handling.

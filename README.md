@@ -204,7 +204,9 @@ Open **Settings** from the left sidebar to manage General preferences, AI Provid
 
 - **Non-secret preferences (SQLite v2 `app_settings`):** default provider, Ollama base URL, Ollama model, and OpenAI model persist via `GET /api/settings`, `PATCH /api/settings`, and `POST /api/settings/reset`. Changes apply immediately to subsequent `/api/config`, `/api/chat`, and `/api/chat/stream` requests without interrupting an active generation.
 - **Cloud API keys (Windows Credential Manager):** keys submitted through `PUT /api/settings/cloud-credentials` are stored natively via Windows Credential Manager (`Advapi32.dll` generic credential `GHOST_AI/openai_api_key`) and removed via `DELETE /api/settings/cloud-credentials`. Plaintext API keys are **never** written to SQLite, `.env`, logs, or returned to the frontend (which only sees `cloud_configured` and `cloud_key_source`). If OS secure storage is unavailable, the backend fails closed (`503`).
-- **Connection testing:** `POST /api/settings/test-provider` checks Ollama availability/models via `/api/tags` or verifies OpenAI connectivity via `models.list()`, returning safe user-friendly diagnostics.
+- **Connection testing:** `POST /api/settings/test-provider` checks Ollama availability/models via `/api/tags` or verifies OpenAI-compatible connectivity via `models.list()`, returning safe user-friendly diagnostics.
+- **OpenAI-compatible base URL (M5.2):** configure `openai_base_url` (default `https://api.openai.com/v1`) under **Settings → Cloud Model**. Stored as a non-secret preference in `app_settings` and validated strictly (HTTP/HTTPS, hostname required, no embedded credentials, query params, or fragments).
+- **Timeouts & explicit routing (M5.2):** HTTP clients use separate connection (`connect_timeout_seconds`, default `10s`) and read (`request_timeout_seconds`, default `90s`) timeouts via `httpx.Timeout`. Provider selection is always explicit — GHOST **never** silently falls back from local (Ollama) to cloud (OpenAI) or vice versa.
 
 ## Hardware Discovery & Runtime Diagnostics (M5.1)
 
