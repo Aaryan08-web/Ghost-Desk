@@ -70,12 +70,28 @@ pub enum LaunchSpec {
     Sidecar { executable: PathBuf },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct SpawnRequest {
     program: PathBuf,
     args: Vec<String>,
     working_dir: Option<PathBuf>,
     env_overrides: Vec<(String, String)>,
+}
+
+impl fmt::Debug for SpawnRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_env: Vec<(&str, &str)> = self
+            .env_overrides
+            .iter()
+            .map(|(k, _)| (k.as_str(), "[REDACTED]"))
+            .collect();
+        f.debug_struct("SpawnRequest")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("working_dir", &self.working_dir)
+            .field("env_overrides", &redacted_env)
+            .finish()
+    }
 }
 
 impl SpawnRequest {
@@ -1952,6 +1968,35 @@ mod tests {
         let debug_str = format!("{session:?}");
         assert!(!debug_str.contains(&token1));
         assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn spawn_request_debug_redacts_env_override_values() {
+        let secret_token = "m311-temporary-bearer-token-value-123456";
+        let request = SpawnRequest {
+            program: PathBuf::from(r"D:\GHOST\backend\.venv\Scripts\python.exe"),
+            args: vec![
+                "run_server.py".to_string(),
+                "--host".to_string(),
+                "127.0.0.1".to_string(),
+                "--port".to_string(),
+                "8000".to_string(),
+            ],
+            working_dir: Some(PathBuf::from(r"D:\GHOST\backend")),
+            env_overrides: vec![
+                ("GHOST_INSTANCE_ID".to_string(), "inst-debug-1".to_string()),
+                ("GHOST_API_TOKEN".to_string(), secret_token.to_string()),
+            ],
+        };
+
+        let debug_str = format!("{request:?}");
+        assert!(!debug_str.contains(secret_token));
+        assert!(debug_str.contains("[REDACTED]"));
+        assert!(!debug_str.contains("inst-debug-1"));
+        assert!(debug_str.contains("GHOST_API_TOKEN"));
+        assert!(debug_str.contains("python.exe"));
+        assert!(debug_str.contains("run_server.py"));
+        assert!(debug_str.contains("working_dir"));
     }
 
     #[test]
