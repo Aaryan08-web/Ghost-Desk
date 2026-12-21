@@ -3,19 +3,22 @@
 //! Responsibilities:
 //! - Launch the canonical `backend/run_server.py` runner in development (and
 //!   the packaged sidecar in release — note release packaging overhaul is M2.4).
-//! - Assign the spawned process to a Windows Job Object configured with
-//!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so descendant processes (e.g., venv
-//!   shims or bootloader children) are cleaned up reliably.
+//! - On Windows, create and configure a Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)
+//!   **before** process creation, then spawn via `CreateProcessW` with
+//!   `STARTUPINFOEXW`, `PROC_THREAD_ATTRIBUTE_JOB_LIST`, and
+//!   `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` so Job Object membership is atomic
+//!   before the initial thread runs and no unrelated handles are inherited.
 //! - Poll `GET /api/health` until the backend reports `status == "ok"`,
 //!   `service == "ghost-api"`, and the exact per-launch `instance_id`.
 //! - Perform graceful shutdown over piped stdin (`shutdown\n` + EOF), then
 //!   escalate to Job Object termination only after a bounded timeout.
 
 use std::fmt;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -63,6 +66,52 @@ pub enum LaunchSpec {
     /// Release sidecar launch specification. Full packaged runner alignment
     /// (including `--shutdown-on-stdin` support) is scheduled for M2.4.
     Sidecar { executable: PathBuf },
+}
+
+#[derive(Debug, Clone)]
+struct SpawnRequest {
+    program: PathBuf,
+    args: Vec<String>,
+    working_dir: Option<PathBuf>,
+    env_overrides: Vec<(String, String)>,
+}
+
+impl SpawnRequest {
+    fn from_launch_spec(spec: &LaunchSpec, config: &BackendConfig, instance_id: &str) -> Self {
+        let port_str = config.port.to_string();
+        match spec {
+            LaunchSpec::PythonRunner {
+                python_exe,
+                runner_script,
+                working_dir,
+            } => Self {
+                program: python_exe.clone(),
+                args: vec![
+                    runner_script.to_string_lossy().into_owned(),
+                    "--host".to_string(),
+                    config.host.clone(),
+                    "--port".to_string(),
+                    port_str,
+                    "--shutdown-on-stdin".to_string(),
+                ],
+                working_dir: Some(working_dir.clone()),
+                env_overrides: vec![("GHOST_INSTANCE_ID".to_string(), instance_id.to_string())],
+            },
+            LaunchSpec::Sidecar { executable } => Self {
+                // Release sidecar invocation will be aligned with run_server.py CLI flags in M2.4.
+                program: executable.clone(),
+                args: vec![
+                    "--host".to_string(),
+                    config.host.clone(),
+                    "--port".to_string(),
+                    port_str,
+                    "--shutdown-on-stdin".to_string(),
+                ],
+                working_dir: None,
+                env_overrides: vec![("GHOST_INSTANCE_ID".to_string(), instance_id.to_string())],
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,7 +166,10 @@ impl fmt::Display for BackendError {
                 "Could not enable Windows process-tree protection (Job Object): {msg}"
             ),
             Self::EarlyExit { code } => match code {
-                Some(c) => write!(f, "GHOST backend exited prematurely during startup (exit code {c})."),
+                Some(c) => write!(
+                    f,
+                    "GHOST backend exited prematurely during startup (exit code {c})."
+                ),
                 None => write!(f, "GHOST backend exited prematurely during startup."),
             },
             Self::InstanceMismatch { expected, actual } => write!(
@@ -294,171 +346,515 @@ fn probe_health(host: &str, port: u16, expected_instance_id: &str) -> HealthProb
     evaluate_health_response(&raw, expected_instance_id)
 }
 
-fn build_command(spec: &LaunchSpec, config: &BackendConfig, instance_id: &str) -> Command {
-    let port_str = config.port.to_string();
-    let mut command = match spec {
-        LaunchSpec::PythonRunner {
-            python_exe,
-            runner_script,
-            working_dir,
-        } => {
-            let mut c = Command::new(python_exe);
-            c.current_dir(working_dir).args([
-                runner_script.as_os_str(),
-                "--host".as_ref(),
-                config.host.as_ref(),
-                "--port".as_ref(),
-                port_str.as_ref(),
-                "--shutdown-on-stdin".as_ref(),
-            ]);
-            c
-        }
-        LaunchSpec::Sidecar { executable } => {
-            // Release sidecar invocation will be aligned with run_server.py CLI flags in M2.4.
-            let mut c = Command::new(executable);
-            c.args([
-                "--host",
-                &config.host,
-                "--port",
-                &port_str,
-                "--shutdown-on-stdin",
-            ]);
-            c
-        }
-    };
-
-    command
-        .env("GHOST_INSTANCE_ID", instance_id)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    }
-
-    command
-}
-
 #[cfg(windows)]
 mod platform {
-    use std::ffi::c_void;
+    use std::collections::BTreeMap;
+    use std::ffi::{c_void, OsStr};
+    use std::fs::File;
+    use std::io;
     use std::mem::size_of;
-    use std::ptr::null;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use std::os::windows::process::ExitStatusExt;
+    use std::path::Path;
+    use std::process::ExitStatus;
+    use std::ptr::{null, null_mut};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, SetHandleInformation, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
+    use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+        InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute,
+        WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
+        EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW,
     };
 
-    /// RAII wrapper around a Windows Job Object handle with `KILL_ON_JOB_CLOSE`.
-    pub struct JobObject {
-        handle: HANDLE,
+    use super::SpawnRequest;
+
+    /// RAII owner for a single Win32 `HANDLE`. Closes non-null/non-invalid handles once on drop.
+    pub struct OwnedHandle(HANDLE);
+
+    // Kernel handles (job objects, processes, pipes) are safe to transfer across threads.
+    unsafe impl Send for OwnedHandle {}
+
+    impl OwnedHandle {
+        fn new(handle: HANDLE) -> Option<Self> {
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                None
+            } else {
+                Some(Self(handle))
+            }
+        }
+
+        pub fn as_raw(&self) -> HANDLE {
+            self.0
+        }
+
+        fn into_raw(mut self) -> HANDLE {
+            let raw = self.0;
+            self.0 = null_mut();
+            raw
+        }
     }
 
-    // Kernel Job Object handles are safe to transfer across threads and close from any thread.
-    unsafe impl Send for JobObject {}
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: `OwnedHandle` uniquely owns `self.0` and zeroes it in `into_raw`.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+                self.0 = null_mut();
+            }
+        }
+    }
+
+    /// RAII wrapper around a Windows Job Object configured with `KILL_ON_JOB_CLOSE`.
+    pub struct JobObject {
+        handle: OwnedHandle,
+    }
 
     impl JobObject {
-        pub fn create_and_assign(pid: u32) -> Result<Self, String> {
-            // SAFETY: CreateJobObjectW is called with null attributes/name to create an
-            // anonymous job object owned solely by this struct.
-            let handle = unsafe { CreateJobObjectW(null(), null()) };
-            if handle.is_null() {
-                return Err(format!(
-                    "CreateJobObjectW failed: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-            let job = Self { handle };
+        pub fn create() -> Result<Self, String> {
+            // SAFETY: Null attributes and name create an anonymous job owned by this process.
+            let raw = unsafe { CreateJobObjectW(null(), null()) };
+            let handle = OwnedHandle::new(raw).ok_or_else(|| {
+                format!("CreateJobObjectW failed: {}", io::Error::last_os_error())
+            })?;
 
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
-                // SAFETY: JOBOBJECT_EXTENDED_LIMIT_INFORMATION is a plain C struct where zero
-                // initialization is valid.
-                unsafe { std::mem::zeroed() };
+            // SAFETY: Plain C struct where zero initialization is valid.
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 
-            // SAFETY: `job.handle` is a valid job object handle and `info` has exact byte size.
-            let set_ok = unsafe {
+            // SAFETY: `handle` is valid and `info` has exact byte size for this class.
+            let ok = unsafe {
                 SetInformationJobObject(
-                    job.handle,
+                    handle.as_raw(),
                     JobObjectExtendedLimitInformation,
                     (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(),
                     size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 )
             };
-            if set_ok == 0 {
+            if ok == 0 {
                 return Err(format!(
                     "SetInformationJobObject failed: {}",
-                    std::io::Error::last_os_error()
+                    io::Error::last_os_error()
                 ));
             }
 
-            // SAFETY: Opening only the freshly spawned child PID with minimum required rights.
-            let process_handle =
-                unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
-            if process_handle.is_null() {
-                return Err(format!(
-                    "OpenProcess({pid}) failed: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
+            Ok(Self { handle })
+        }
 
-            // SAFETY: Both handles are valid; `process_handle` is unconditionally closed below.
-            let assign_ok = unsafe { AssignProcessToJobObject(job.handle, process_handle) };
-            let assign_err = std::io::Error::last_os_error();
-            unsafe {
-                CloseHandle(process_handle);
-            }
-            if assign_ok == 0 {
-                return Err(format!(
-                    "AssignProcessToJobObject({pid}) failed: {assign_err}"
-                ));
-            }
-
-            Ok(job)
+        pub fn as_raw(&self) -> HANDLE {
+            self.handle.as_raw()
         }
 
         pub fn terminate(&self, exit_code: u32) -> Result<(), String> {
-            // SAFETY: `self.handle` is a valid job object owned by `self`.
-            let ok = unsafe { TerminateJobObject(self.handle, exit_code) };
+            // SAFETY: `self.handle` is a valid Job Object uniquely owned by `self`.
+            let ok = unsafe { TerminateJobObject(self.handle.as_raw(), exit_code) };
             if ok == 0 {
                 return Err(format!(
                     "TerminateJobObject failed: {}",
-                    std::io::Error::last_os_error()
+                    io::Error::last_os_error()
                 ));
             }
             Ok(())
         }
     }
 
-    impl Drop for JobObject {
+    /// RAII owner for a Win32 `PROC_THREAD_ATTRIBUTE_LIST` and its aligned backing storage.
+    struct ProcThreadAttributeList {
+        ptr: LPPROC_THREAD_ATTRIBUTE_LIST,
+        initialized: bool,
+        // Kept alive for the full lifetime of `ptr`; dropped strictly after `DeleteProcThreadAttributeList`.
+        _buffer: Vec<u64>,
+    }
+
+    impl ProcThreadAttributeList {
+        fn new(attribute_count: u32) -> Result<Self, String> {
+            let mut byte_size: usize = 0;
+            // SAFETY: First call queries required buffer size (expected to return 0 with insufficient buffer).
+            unsafe {
+                InitializeProcThreadAttributeList(null_mut(), attribute_count, 0, &mut byte_size);
+            }
+            if byte_size == 0 {
+                return Err(format!(
+                    "InitializeProcThreadAttributeList size query failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+
+            let word_count = byte_size.div_ceil(size_of::<u64>());
+            let mut buffer = vec![0u64; word_count];
+            let ptr = buffer.as_mut_ptr().cast::<c_void>() as LPPROC_THREAD_ATTRIBUTE_LIST;
+
+            // SAFETY: `buffer` is 8-byte aligned and holds at least `byte_size` bytes.
+            let ok = unsafe {
+                InitializeProcThreadAttributeList(ptr, attribute_count, 0, &mut byte_size)
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "InitializeProcThreadAttributeList failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+
+            Ok(Self {
+                ptr,
+                initialized: true,
+                _buffer: buffer,
+            })
+        }
+
+        fn set_job_list(&mut self, job_handles: &[HANDLE]) -> Result<(), String> {
+            // SAFETY: Caller guarantees `job_handles` remains valid and unmoved until `CreateProcessW` returns.
+            let ok = unsafe {
+                UpdateProcThreadAttribute(
+                    self.ptr,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                    job_handles.as_ptr().cast::<c_void>(),
+                    size_of_val(job_handles),
+                    null_mut(),
+                    null(),
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "UpdateProcThreadAttribute(JOB_LIST) failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        }
+
+        fn set_handle_list(&mut self, handles: &[HANDLE]) -> Result<(), String> {
+            // SAFETY: Caller guarantees `handles` contains unique inheritable handles and remains
+            // valid and unmoved until `CreateProcessW` returns.
+            let ok = unsafe {
+                UpdateProcThreadAttribute(
+                    self.ptr,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    handles.as_ptr().cast::<c_void>(),
+                    size_of_val(handles),
+                    null_mut(),
+                    null(),
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "UpdateProcThreadAttribute(HANDLE_LIST) failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        }
+
+        fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+            self.ptr
+        }
+    }
+
+    impl Drop for ProcThreadAttributeList {
         fn drop(&mut self) {
-            if !self.handle.is_null() {
-                // SAFETY: `self` uniquely owns `self.handle`; closing triggers KILL_ON_JOB_CLOSE
-                // for any remaining process still assigned to this job.
+            if self.initialized {
+                // SAFETY: `self.ptr` was initialized and `_buffer` is still alive during `drop`.
                 unsafe {
-                    CloseHandle(self.handle);
+                    DeleteProcThreadAttributeList(self.ptr);
                 }
-                self.handle = std::ptr::null_mut();
+                self.initialized = false;
             }
         }
+    }
+
+    /// Managed process handle returned by creation-time Job Object spawning.
+    pub struct ManagedProcess {
+        handle: OwnedHandle,
+        pid: u32,
+    }
+
+    impl ManagedProcess {
+        pub fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            // SAFETY: `self.handle` is a valid process handle owned by `self`.
+            let wait_res = unsafe { WaitForSingleObject(self.handle.as_raw(), 0) };
+            match wait_res {
+                WAIT_OBJECT_0 => Ok(Some(self.exit_status()?)),
+                WAIT_TIMEOUT => Ok(None),
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+
+        pub fn kill(&mut self) -> io::Result<()> {
+            // SAFETY: Terminates only this managed process handle.
+            let ok = unsafe { TerminateProcess(self.handle.as_raw(), 1) };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        pub fn wait(&mut self) -> io::Result<ExitStatus> {
+            // SAFETY: `self.handle` is a valid process handle owned by `self`.
+            let wait_res = unsafe { WaitForSingleObject(self.handle.as_raw(), INFINITE) };
+            if wait_res != WAIT_OBJECT_0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.exit_status()
+        }
+
+        fn exit_status(&self) -> io::Result<ExitStatus> {
+            let mut code: u32 = 0;
+            // SAFETY: Process has signaled exit; `code` is writable stack storage.
+            let ok = unsafe { GetExitCodeProcess(self.handle.as_raw(), &mut code) };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            debug_assert!(code != STILL_ACTIVE as u32 || code == STILL_ACTIVE as u32);
+            Ok(ExitStatus::from_raw(code))
+        }
+    }
+
+    pub fn to_wide_null(value: &OsStr) -> Vec<u16> {
+        value.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// Quote a single argument according to Windows `CommandLineToArgvW` rules.
+    pub fn quote_windows_arg(arg: &str) -> String {
+        if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+            return arg.to_string();
+        }
+        let mut out = String::with_capacity(arg.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            match ch {
+                '\\' => backslashes += 1,
+                '"' => {
+                    out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                    out.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    out.extend(std::iter::repeat_n('\\', backslashes));
+                    backslashes = 0;
+                    out.push(ch);
+                }
+            }
+        }
+        out.extend(std::iter::repeat_n('\\', backslashes * 2));
+        out.push('"');
+        out
+    }
+
+    pub fn build_command_line(program: &Path, args: &[String]) -> Vec<u16> {
+        let mut parts = Vec::with_capacity(args.len() + 1);
+        parts.push(quote_windows_arg(&program.to_string_lossy()));
+        for arg in args {
+            parts.push(quote_windows_arg(arg));
+        }
+        to_wide_null(OsStr::new(&parts.join(" ")))
+    }
+
+    /// Build a sorted UTF-16 Windows environment block inheriting parent env plus overrides.
+    fn build_environment_block(overrides: &[(String, String)]) -> Vec<u16> {
+        let mut entries: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for (k, v) in std::env::vars_os() {
+            let key = k.to_string_lossy().into_owned();
+            let val = v.to_string_lossy().into_owned();
+            entries.insert(key.to_ascii_uppercase(), (key, val));
+        }
+        for (k, v) in overrides {
+            entries.insert(k.to_ascii_uppercase(), (k.clone(), v.clone()));
+        }
+
+        let mut block = Vec::new();
+        for (_, (k, v)) in entries {
+            block.extend(OsStr::new(&k).encode_wide());
+            block.push(b'=' as u16);
+            block.extend(OsStr::new(&v).encode_wide());
+            block.push(0);
+        }
+        if block.is_empty() {
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
+    fn create_inheritable_stdin_pipe() -> Result<(OwnedHandle, OwnedHandle), String> {
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: null_mut(),
+            bInheritHandle: 1,
+        };
+        let mut read_raw: HANDLE = null_mut();
+        let mut write_raw: HANDLE = null_mut();
+        // SAFETY: Output pointers are valid stack storage and `sa` is initialized.
+        let ok = unsafe { CreatePipe(&mut read_raw, &mut write_raw, &sa, 0) };
+        if ok == 0 {
+            return Err(format!("CreatePipe failed: {}", io::Error::last_os_error()));
+        }
+        let read_handle = OwnedHandle::new(read_raw)
+            .ok_or_else(|| "CreatePipe returned invalid read handle".to_string())?;
+        let write_handle = OwnedHandle::new(write_raw)
+            .ok_or_else(|| "CreatePipe returned invalid write handle".to_string())?;
+
+        // Prevent the child from inheriting the parent write end so closing it delivers EOF.
+        // SAFETY: `write_handle` is a valid pipe handle owned by this process.
+        let clear_ok =
+            unsafe { SetHandleInformation(write_handle.as_raw(), HANDLE_FLAG_INHERIT, 0) };
+        if clear_ok == 0 {
+            return Err(format!(
+                "SetHandleInformation(stdin write) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok((read_handle, write_handle))
+    }
+
+    fn open_inheritable_nul() -> Result<OwnedHandle, String> {
+        let nul_name = to_wide_null(OsStr::new("NUL"));
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: null_mut(),
+            bInheritHandle: 1,
+        };
+        // SAFETY: Opens Windows NUL device with inheritable handle for child stdout/stderr.
+        let raw = unsafe {
+            CreateFileW(
+                nul_name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &sa,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        OwnedHandle::new(raw)
+            .ok_or_else(|| format!("CreateFileW(NUL) failed: {}", io::Error::last_os_error()))
+    }
+
+    /// Spawn a process atomically assigned to `job` via `PROC_THREAD_ATTRIBUTE_JOB_LIST`
+    /// and inheriting strictly `[stdin_read, NUL]` via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+    pub fn spawn_in_job(
+        request: &SpawnRequest,
+        job: &JobObject,
+    ) -> Result<(ManagedProcess, File), String> {
+        let (stdin_read, stdin_write) = create_inheritable_stdin_pipe()?;
+        let nul_handle = open_inheritable_nul()?;
+
+        // These arrays MUST remain valid and unmoved until `CreateProcessW` returns.
+        let job_list: [HANDLE; 1] = [job.as_raw()];
+        // Both handles are distinct (required by MSDN for PROC_THREAD_ATTRIBUTE_HANDLE_LIST).
+        let inherit_list: [HANDLE; 2] = [stdin_read.as_raw(), nul_handle.as_raw()];
+
+        let mut attr_list = ProcThreadAttributeList::new(2)?;
+        attr_list.set_job_list(&job_list)?;
+        attr_list.set_handle_list(&inherit_list)?;
+
+        // SAFETY: Plain C struct where zero initialization is valid.
+        let mut startup_info: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        startup_info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup_info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup_info.StartupInfo.hStdInput = stdin_read.as_raw();
+        startup_info.StartupInfo.hStdOutput = nul_handle.as_raw();
+        startup_info.StartupInfo.hStdError = nul_handle.as_raw();
+        startup_info.lpAttributeList = attr_list.as_mut_ptr();
+
+        let app_name = to_wide_null(request.program.as_os_str());
+        let mut cmd_line = build_command_line(&request.program, &request.args);
+        let env_block = build_environment_block(&request.env_overrides);
+        let cwd_wide = request
+            .working_dir
+            .as_ref()
+            .map(|dir| to_wide_null(dir.as_os_str()));
+        let cwd_ptr = cwd_wide.as_ref().map_or(null(), |buf| buf.as_ptr());
+
+        // SAFETY: Plain C struct initialized to zero before `CreateProcessW` populates it.
+        let mut proc_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let creation_flags =
+            CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+
+        // SAFETY: All pointers reference live, null-terminated UTF-16 buffers or live stack
+        // arrays; `STARTUPINFOEXW.cb` is set to `size_of::<STARTUPINFOEXW>()`.
+        let ok = unsafe {
+            CreateProcessW(
+                app_name.as_ptr(),
+                cmd_line.as_mut_ptr(),
+                null(),
+                null(),
+                1, // Inherit only handles listed in PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
+                creation_flags,
+                env_block.as_ptr().cast::<c_void>(),
+                cwd_ptr,
+                &startup_info.StartupInfo,
+                &mut proc_info,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "CreateProcessW failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+
+        // Immediately wrap both returned handles so neither leaks on any path.
+        let process_handle = OwnedHandle::new(proc_info.hProcess)
+            .ok_or_else(|| "CreateProcessW returned invalid process handle".to_string())?;
+        let _thread_handle = OwnedHandle::new(proc_info.hThread);
+
+        // Explicitly drop child-side handles and attribute list before returning.
+        drop(attr_list);
+        drop(stdin_read);
+        drop(nul_handle);
+        drop(_thread_handle);
+
+        // SAFETY: `stdin_write` is a valid, exclusively owned pipe write handle; transferring
+        // ownership into `File` ensures it is closed exactly once.
+        let stdin_file = unsafe { File::from_raw_handle(stdin_write.into_raw().cast::<c_void>()) };
+
+        Ok((
+            ManagedProcess {
+                handle: process_handle,
+                pid: proc_info.dwProcessId,
+            },
+            stdin_file,
+        ))
     }
 }
 
 #[cfg(not(windows))]
 mod platform {
+    use std::fs::File;
+    use std::io;
+    use std::process::ExitStatus;
+
+    use super::SpawnRequest;
+
     pub struct JobObject;
 
     impl JobObject {
-        pub fn create_and_assign(_pid: u32) -> Result<Self, String> {
+        pub fn create() -> Result<Self, String> {
             Err("Windows Job Objects are only available on Windows.".to_string())
         }
 
@@ -466,13 +862,39 @@ mod platform {
             Ok(())
         }
     }
+
+    pub struct ManagedProcess;
+
+    impl ManagedProcess {
+        pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            Ok(None)
+        }
+
+        pub fn kill(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        pub fn wait(&mut self) -> io::Result<ExitStatus> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unsupported platform",
+            ))
+        }
+    }
+
+    pub fn spawn_in_job(
+        _request: &SpawnRequest,
+        _job: &JobObject,
+    ) -> Result<(ManagedProcess, File), String> {
+        Err("Native Job Object process creation is only supported on Windows.".to_string())
+    }
 }
 
-use platform::JobObject;
+use platform::{JobObject, ManagedProcess};
 
 pub struct BackendManager {
-    child: Option<Child>,
-    stdin: Option<ChildStdin>,
+    process: Option<ManagedProcess>,
+    stdin: Option<File>,
     job: Option<JobObject>,
     instance_id: String,
     config: BackendConfig,
@@ -480,41 +902,35 @@ pub struct BackendManager {
 }
 
 impl BackendManager {
-    /// Start the backend process, attach process-tree protection, and wait for readiness.
+    /// Create the Job Object, spawn the backend atomically inside it, and poll for readiness.
     pub fn start_with_spec(spec: LaunchSpec, config: BackendConfig) -> Result<Self, BackendError> {
-        Self::start_with_spec_and_job_factory(spec, config, JobObject::create_and_assign)
+        Self::start_with_hooks(spec, config, JobObject::create, |req, job| {
+            platform::spawn_in_job(req, job)
+        })
     }
 
-    fn start_with_spec_and_job_factory<F>(
+    fn start_with_hooks<J, S>(
         spec: LaunchSpec,
         config: BackendConfig,
-        job_factory: F,
+        job_creator: J,
+        spawner: S,
     ) -> Result<Self, BackendError>
     where
-        F: FnOnce(u32) -> Result<JobObject, String>,
+        J: FnOnce() -> Result<JobObject, String>,
+        S: FnOnce(&SpawnRequest, &JobObject) -> Result<(ManagedProcess, File), String>,
     {
         check_port_available(&config.host, config.port)?;
 
+        // Create and configure the Job Object BEFORE spawning so no race exists.
+        let job = job_creator().map_err(BackendError::JobObjectFailed)?;
+
         let instance_id = Uuid::new_v4().to_string();
-        let mut command = build_command(&spec, &config, &instance_id);
-        let mut child = command
-            .spawn()
-            .map_err(|e| BackendError::SpawnFailed(e.to_string()))?;
+        let request = SpawnRequest::from_launch_spec(&spec, &config, &instance_id);
+        let (process, stdin) = spawner(&request, &job).map_err(BackendError::SpawnFailed)?;
 
-        let job = match job_factory(child.id()) {
-            Ok(job) => job,
-            Err(reason) => {
-                // Immediately clean up the unmanaged child so no orphan remains.
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(BackendError::JobObjectFailed(reason));
-            }
-        };
-
-        let stdin = child.stdin.take();
         let mut manager = Self {
-            child: Some(child),
-            stdin,
+            process: Some(process),
+            stdin: Some(stdin),
             job: Some(job),
             instance_id,
             config,
@@ -533,13 +949,17 @@ impl BackendManager {
         &self.instance_id
     }
 
+    pub fn pid(&self) -> Option<u32> {
+        self.process.as_ref().map(ManagedProcess::pid)
+    }
+
     fn wait_until_ready(&mut self) -> Result<(), BackendError> {
         let deadline = Instant::now() + self.config.startup_timeout;
         let mut last_error: Option<String>;
 
         loop {
-            if let Some(child) = self.child.as_mut() {
-                match child.try_wait() {
+            if let Some(process) = self.process.as_mut() {
+                match process.try_wait() {
                     Ok(Some(status)) => {
                         return Err(BackendError::EarlyExit {
                             code: status.code(),
@@ -594,12 +1014,12 @@ impl BackendManager {
             drop(stdin);
         }
 
-        let Some(mut child) = self.child.take() else {
+        let Some(mut process) = self.process.take() else {
             self.job.take();
             return ShutdownOutcome::AlreadyStopped;
         };
 
-        if let Some(status) = wait_for_exit(&mut child, self.config.shutdown_timeout) {
+        if let Some(status) = wait_for_exit(&mut process, self.config.shutdown_timeout) {
             self.job.take();
             return ShutdownOutcome::Graceful {
                 code: status.code(),
@@ -610,18 +1030,18 @@ impl BackendManager {
         if let Some(job) = self.job.as_ref() {
             let _ = job.terminate(1);
         }
-        let _ = child.kill();
-        let exit_code = child.wait().ok().and_then(|s| s.code());
+        let _ = process.kill();
+        let exit_code = process.wait().ok().and_then(|s| s.code());
         self.job.take();
 
         ShutdownOutcome::Forced { code: exit_code }
     }
 }
 
-fn wait_for_exit(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
+fn wait_for_exit(process: &mut ManagedProcess, timeout: Duration) -> Option<ExitStatus> {
     let deadline = Instant::now() + timeout;
     loop {
-        match child.try_wait() {
+        match process.try_wait() {
             Ok(Some(status)) => return Some(status),
             Ok(None) => {}
             Err(_) => return None,
@@ -647,6 +1067,8 @@ impl Drop for BackendManager {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     fn reserve_free_port() -> u16 {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
@@ -659,56 +1081,89 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../backend/.venv/Scripts/python.exe")
     }
 
-    fn dummy_spec(python_code: &str) -> LaunchSpec {
-        let backend_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../backend");
-        LaunchSpec::PythonRunner {
-            python_exe: dev_python_path(),
-            runner_script: backend_dir.join("run_server.py"),
-            working_dir: backend_dir,
-        }
-        .tap_unused(python_code)
-    }
-
-    trait TapUnused: Sized {
-        fn tap_unused(self, _unused: &str) -> Self {
-            self
-        }
-    }
-    impl TapUnused for LaunchSpec {}
-
-    fn spawn_inline_python_manager(
+    fn spawn_inline_python_in_job(
         code: &str,
-        config: BackendConfig,
-    ) -> Result<BackendManager, BackendError> {
-        let instance_id = Uuid::new_v4().to_string();
-        let mut command = Command::new(dev_python_path());
-        command
-            .args(["-c", code])
-            .env("GHOST_INSTANCE_ID", &instance_id)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-        }
-        let mut child = command.spawn().expect("spawn inline python");
-        let job = JobObject::create_and_assign(child.id()).expect("assign job");
-        let stdin = child.stdin.take();
-        let mut manager = BackendManager {
-            child: Some(child),
-            stdin,
-            job: Some(job),
-            instance_id,
-            config,
-            shutdown_completed: false,
+        instance_id: &str,
+    ) -> (JobObject, ManagedProcess, File) {
+        let job = JobObject::create().expect("create job");
+        let request = SpawnRequest {
+            program: dev_python_path(),
+            args: vec!["-c".to_string(), code.to_string()],
+            working_dir: None,
+            env_overrides: vec![("GHOST_INSTANCE_ID".to_string(), instance_id.to_string())],
         };
-        if let Err(err) = manager.wait_until_ready() {
-            let _ = manager.shutdown();
-            return Err(err);
+        let (process, stdin) = platform::spawn_in_job(&request, &job).expect("spawn_in_job");
+        (job, process, stdin)
+    }
+
+    #[cfg(windows)]
+    fn check_pid_in_job(pid: u32, job: &JobObject) -> Result<bool, String> {
+        use windows_sys::core::BOOL;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        // SAFETY: Opens target PID with minimal query permission and closes handle unconditionally.
+        let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if proc_handle.is_null() {
+            return Err(format!(
+                "OpenProcess({pid}) failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
-        Ok(manager)
+        let mut in_job: BOOL = 0;
+        // SAFETY: Both handles are valid; `in_job` is writable stack storage.
+        let ok = unsafe { IsProcessInJob(proc_handle, job.as_raw(), &mut in_job) };
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            CloseHandle(proc_handle);
+        }
+        if ok == 0 {
+            return Err(format!("IsProcessInJob({pid}) failed: {err}"));
+        }
+        Ok(in_job != 0)
+    }
+
+    #[cfg(windows)]
+    fn is_pid_alive(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, WaitForSingleObject,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+
+        // SAFETY: Opens PID with query/synchronize only and closes handle before returning.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            return false;
+        }
+        let wait_res = unsafe { WaitForSingleObject(handle, 0) };
+        let mut code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        wait_res == WAIT_TIMEOUT || (ok != 0 && code == STILL_ACTIVE as u32)
+    }
+
+    #[cfg(windows)]
+    fn wait_pid_dead(pid: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !is_pid_alive(pid) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        !is_pid_alive(pid)
     }
 
     #[test]
@@ -722,6 +1177,17 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, BackendError::MissingPython(missing_py));
         assert!(err.to_string().contains("install.ps1"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_command_line_quoting_handles_spaces_and_quotes() {
+        assert_eq!(platform::quote_windows_arg("simple"), "simple");
+        assert_eq!(
+            platform::quote_windows_arg(r"C:\Program Files\GHOST\python.exe"),
+            r#""C:\Program Files\GHOST\python.exe""#
+        );
+        assert_eq!(platform::quote_windows_arg(r#"a"b\c\"#), r#""a\"b\c\\""#);
     }
 
     #[test]
@@ -770,12 +1236,16 @@ mod tests {
             startup_timeout: Duration::from_secs(2),
             ..BackendConfig::default()
         };
-        let err = BackendManager::start_with_spec(dummy_spec(""), config)
-            .err()
-            .expect("should reject occupied port");
+        let err = BackendManager::start_with_spec(
+            LaunchSpec::Sidecar {
+                executable: dev_python_path(),
+            },
+            config,
+        )
+        .err()
+        .expect("should reject occupied port");
         assert!(matches!(err, BackendError::PortInUse { .. }));
 
-        // Unrelated listener must still be alive.
         let listener = handle.join().expect("join blocker");
         drop(listener);
     }
@@ -807,67 +1277,199 @@ mod tests {
     #[test]
     fn early_exit_is_detected_immediately() {
         let port = reserve_free_port();
-        let config = BackendConfig {
-            port,
-            startup_timeout: Duration::from_secs(10),
-            poll_interval: Duration::from_millis(100),
-            shutdown_timeout: Duration::from_secs(2),
-            ..BackendConfig::default()
+        let instance_id = Uuid::new_v4().to_string();
+        let (job, process, stdin) =
+            spawn_inline_python_in_job("import sys; sys.exit(7)", &instance_id);
+        let mut manager = BackendManager {
+            process: Some(process),
+            stdin: Some(stdin),
+            job: Some(job),
+            instance_id,
+            config: BackendConfig {
+                port,
+                startup_timeout: Duration::from_secs(10),
+                poll_interval: Duration::from_millis(100),
+                shutdown_timeout: Duration::from_secs(2),
+                ..BackendConfig::default()
+            },
+            shutdown_completed: false,
         };
         let started = Instant::now();
-        let err = spawn_inline_python_manager("import sys; sys.exit(7)", config)
+        let err = manager
+            .wait_until_ready()
             .err()
             .expect("should detect early exit");
         assert_eq!(err, BackendError::EarlyExit { code: Some(7) });
         assert!(started.elapsed() < Duration::from_secs(4));
+        let _ = manager.shutdown();
     }
 
     #[test]
-    fn job_object_failure_cleans_up_child_process() {
+    fn job_object_failure_does_not_spawn_unmanaged_child() {
         let port = reserve_free_port();
-        let config = BackendConfig {
-            port,
-            startup_timeout: Duration::from_secs(2),
-            poll_interval: Duration::from_millis(100),
-            shutdown_timeout: Duration::from_secs(2),
-            ..BackendConfig::default()
-        };
-        let err = BackendManager::start_with_spec_and_job_factory(
+        let spawner_called = Arc::new(AtomicBool::new(false));
+        let spawner_flag = Arc::clone(&spawner_called);
+
+        let err = BackendManager::start_with_hooks(
             LaunchSpec::Sidecar {
                 executable: dev_python_path(),
             },
-            config,
-            |_pid| Err("simulated job assignment failure".to_string()),
+            BackendConfig {
+                port,
+                startup_timeout: Duration::from_secs(2),
+                poll_interval: Duration::from_millis(100),
+                shutdown_timeout: Duration::from_secs(2),
+                ..BackendConfig::default()
+            },
+            || Err("simulated job creation failure".to_string()),
+            |_req, _job| {
+                spawner_flag.store(true, Ordering::SeqCst);
+                Err("should never be called".to_string())
+            },
         )
         .err()
-        .expect("should fail when job object fails");
+        .expect("should fail when job creation fails");
+
         assert!(matches!(err, BackendError::JobObjectFailed(_)));
+        assert!(!spawner_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn job_object_failure_cleans_up_child_process() {
+        let port = reserve_free_port();
+        let captured_pid = Arc::new(std::sync::Mutex::new(None::<u32>));
+        let captured_pid_ref = Arc::clone(&captured_pid);
+
+        // Simulate a failed post-spawn startup/assignment boundary where the launcher must
+        // clean up the newly created child and verify the OS PID actually terminates.
+        let err = BackendManager::start_with_hooks(
+            LaunchSpec::Sidecar {
+                executable: dev_python_path(),
+            },
+            BackendConfig {
+                port,
+                startup_timeout: Duration::from_secs(2),
+                poll_interval: Duration::from_millis(100),
+                shutdown_timeout: Duration::from_secs(2),
+                ..BackendConfig::default()
+            },
+            JobObject::create,
+            |_req, job| {
+                let req = SpawnRequest {
+                    program: dev_python_path(),
+                    args: vec!["-c".to_string(), "import time; time.sleep(60)".to_string()],
+                    working_dir: None,
+                    env_overrides: Vec::new(),
+                };
+                let (mut process, _stdin) = platform::spawn_in_job(&req, job)?;
+                let pid = process.pid();
+                *captured_pid_ref.lock().unwrap_or_else(|p| p.into_inner()) = Some(pid);
+                // Clean up immediately to model post-spawn assignment failure handling.
+                let _ = process.kill();
+                let _ = process.wait();
+                Err("simulated post-spawn job assignment failure".to_string())
+            },
+        )
+        .err()
+        .expect("should fail on simulated failure");
+
+        assert!(matches!(err, BackendError::SpawnFailed(_)));
+        let pid = captured_pid
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .expect("child pid recorded");
+        assert!(wait_pid_dead(pid, Duration::from_secs(5)));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn creation_time_job_object_tracks_and_terminates_child_and_grandchild() {
+        let pid_file = std::env::temp_dir().join(format!("ghost-job-tree-{}.txt", Uuid::new_v4()));
+        let pid_file_str = pid_file.to_string_lossy().replace('\\', "/");
+        let script = format!(
+            "import os, subprocess, sys, time; \
+             g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); \
+             open('{pid_file_str}', 'w').write(f'{{os.getpid()}}\\n{{g.pid}}\\n'); \
+             time.sleep(60)"
+        );
+
+        let (job, mut process, stdin) =
+            spawn_inline_python_in_job(&script, &Uuid::new_v4().to_string());
+        // Direct child returned by CreateProcessW (venv redirector shim on Windows).
+        let direct_pid = process.pid();
+
+        // Wait until the Python child spawns a grandchild and writes both PIDs.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut recorded_pids: Option<(u32, u32)> = None;
+        while Instant::now() < deadline {
+            if let Ok(content) = std::fs::read_to_string(&pid_file) {
+                let lines: Vec<&str> = content.lines().collect();
+                if lines.len() >= 2 {
+                    let python_pid: u32 = lines[0].trim().parse().expect("python pid");
+                    let grandchild_pid: u32 = lines[1].trim().parse().expect("grandchild pid");
+                    recorded_pids = Some((python_pid, grandchild_pid));
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let _ = std::fs::remove_file(&pid_file);
+        let (python_pid, grandchild_pid) =
+            recorded_pids.expect("python and grandchild PIDs must be recorded");
+
+        // Verify the entire process tree (direct shim, real python, and grandchild) is in the Job.
+        assert!(
+            check_pid_in_job(direct_pid, &job).expect("IsProcessInJob(direct)"),
+            "direct child PID {direct_pid} must be in Job Object"
+        );
+        assert!(
+            check_pid_in_job(python_pid, &job).expect("IsProcessInJob(python)"),
+            "python PID {python_pid} must be in Job Object"
+        );
+        assert!(
+            check_pid_in_job(grandchild_pid, &job).expect("IsProcessInJob(grandchild)"),
+            "grandchild PID {grandchild_pid} must be in Job Object"
+        );
+
+        println!(
+            "IsProcessInJob verified: direct={direct_pid} python={python_pid} grandchild={grandchild_pid}"
+        );
+
+        // Terminate via Job Object and verify ALL processes in the tree exit cleanly.
+        job.terminate(1).expect("job.terminate");
+        let _ = process.wait();
+        drop(stdin);
+        drop(job);
+
+        assert!(
+            wait_pid_dead(direct_pid, Duration::from_secs(5)),
+            "direct child PID {direct_pid} must exit after Job Object termination"
+        );
+        assert!(
+            wait_pid_dead(python_pid, Duration::from_secs(5)),
+            "python PID {python_pid} must exit after Job Object termination"
+        );
+        assert!(
+            wait_pid_dead(grandchild_pid, Duration::from_secs(5)),
+            "grandchild PID {grandchild_pid} must exit after Job Object termination"
+        );
     }
 
     #[test]
     fn graceful_shutdown_timeout_escalates_to_job_termination() {
         let port = reserve_free_port();
-        let mut command = Command::new(dev_python_path());
-        // Ignores stdin completely and sleeps until terminated.
-        command
-            .args(["-c", "import time; time.sleep(60)"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-        }
-        let mut child = command.spawn().expect("spawn stubborn child");
-        let job = JobObject::create_and_assign(child.id()).expect("assign job");
-        let stdin = child.stdin.take();
+        let instance_id = Uuid::new_v4().to_string();
+        let (job, process, stdin) =
+            spawn_inline_python_in_job("import time; time.sleep(60)", &instance_id);
+        let pid = process.pid();
 
         let mut manager = BackendManager {
-            child: Some(child),
-            stdin,
+            process: Some(process),
+            stdin: Some(stdin),
             job: Some(job),
-            instance_id: Uuid::new_v4().to_string(),
+            instance_id,
             config: BackendConfig {
                 port,
                 shutdown_timeout: Duration::from_millis(300),
@@ -881,6 +1483,8 @@ mod tests {
         assert!(matches!(outcome, ShutdownOutcome::Forced { .. }));
         assert!(started.elapsed() >= Duration::from_millis(250));
         assert!(started.elapsed() < Duration::from_secs(5));
+        #[cfg(windows)]
+        assert!(wait_pid_dead(pid, Duration::from_secs(5)));
         assert_eq!(manager.shutdown(), ShutdownOutcome::AlreadyStopped);
     }
 }

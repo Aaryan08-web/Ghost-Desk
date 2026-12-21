@@ -60,7 +60,8 @@ pub fn run() {
                 std::io::Error::other(err.to_string())
             })?;
             eprintln!(
-                "GHOST backend ready (instance_id={})",
+                "GHOST backend ready (pid={:?}, instance_id={})",
+                manager.pid(),
                 manager.instance_id()
             );
             let state = app.state::<BackendState>();
