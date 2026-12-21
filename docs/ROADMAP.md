@@ -6,7 +6,7 @@ This plan is the execution checklist for the repository README. Milestones are s
 
 | # | Milestone | Status |
 |---|---|---|
-| 1 | Repository & Engineering Foundation | Planned |
+| 1 | Repository & Engineering Foundation | Complete |
 | 2 | Reliable Desktop & Backend Runtime | Planned |
 | 3 | Secure API & Data Foundation | Planned |
 | 4 | Complete Desktop Chat Experience | Planned |
@@ -26,11 +26,118 @@ This plan is the execution checklist for the repository README. Milestones are s
 - Document architecture decisions and migration steps.
 - Security and approval enforcement must live outside the language model.
 
-## First work item: M1
+## Completed milestone: M1 — Repository & Engineering Foundation
 
-1. Connect the existing local GHOST starter project to this repository.
-2. Inspect local Git status and preserve any uncommitted changes.
-3. Add a suitable `.gitignore` for Python, Node, Rust/Tauri, secrets, databases, and generated installers.
-4. Add setup and development instructions that match the actual scripts.
-5. Run backend tests, frontend typecheck/build, and Tauri development launch.
-6. Commit the verified baseline.
+Completed and merged to `main`.
+
+- Established the Git repository and preserved the existing Tauri 2 + React/TypeScript + FastAPI + SQLite starter architecture.
+- Added Windows developer setup instructions and Python 3.11–3.13 version detection.
+- Added pytest configuration and isolated temporary SQLite databases for tests.
+- Fixed Vite client environment typing and TypeScript build verification.
+- Separated default development Tauri configuration from release-only backend resource bundling.
+- Verified a fresh Windows clone: installation, both backend test commands, frontend build, `cargo check --offline`, Tauri desktop launch, Vite HTTP response, backend API health, CORS, and UI rendering.
+- Verified clean shutdown and confirmed the original development database remained unchanged by comparing its SHA-256, file length, and modification time before and after testing.
+
+Known non-blocking item: pytest currently emits a Starlette TestClient deprecation warning related to httpx/httpx2. Full packaged release and clean-machine installer testing remain future release work; M1 verification covered the development desktop launch.
+
+## Next work item: M2 — Reliable Desktop & Backend Runtime
+
+- Harden development and packaged backend startup.
+- Add readiness polling, useful logs, graceful shutdown, and Windows process-tree cleanup.
+- Fix frozen-build configuration and verify the packaged backend.
+- **Exit criteria:** Development launch and packaged backend smoke tests pass reliably.
+
+## Remaining milestones
+
+### M3 — Secure API & Data Foundation
+- Authenticate the local desktop-to-backend API session.
+- Restrict host/origin access and redact secrets from logs.
+- Add SQLite connection discipline, foreign-key enforcement, WAL, migrations, indexes, and isolated tests.
+- **Exit criteria:** Unauthenticated API requests are rejected; database and security tests pass.
+
+### M4 — Complete Desktop Chat Experience
+- Conversation list, create/switch/rename/delete, streaming, cancel, markdown/code display, robust error states, and settings.
+- Reflect actual provider configuration in the UI.
+- **Exit criteria:** Multiple conversations persist across restarts and chat controls work reliably.
+
+### M5 — Hybrid AI Runtime & Resource Manager
+- Improve local/cloud provider routing, compatible base URLs, timeouts, model discovery, and error handling.
+- Configure Ollama context and model lifetime; measure RAM/VRAM.
+- Define resource-aware model loading and unloading.
+- **Exit criteria:** Provider switching and failure handling are tested; idle resource use is measured.
+
+### M6 — Safety Core, Permissions & Audit
+- Build a structured tool registry and deny-by-default policy gateway.
+- Add exact-action, expiring, single-use approval records, execution audit logs, and emergency stop.
+- Ensure the model cannot bypass policy or invoke arbitrary commands.
+- **Exit criteria:** Automated tests prove approval tampering, replay, expiry, and policy bypass are rejected.
+
+### M7 — File & Software Project Intelligence
+- Add user-configured workspace allowlists and safe, read-only file/repository inspection.
+- Generate proposed diffs and structured plans.
+- Gate edits, scripts, terminal commands, installations, and tests behind explicit approval.
+- **Exit criteria:** Inspect -> propose diff -> approve exact change -> apply -> test -> audit works end-to-end.
+
+### M8 — Persistent Memory & Personalization
+- Add user-controlled facts/preferences, search, pin/edit/delete/disable, and consent controls.
+- Keep memory separate from raw conversation history.
+- **Exit criteria:** Memory persists across restarts and disabled/deleted memories are not injected into prompts.
+
+### M9 — Voice, Integrations & Automation
+- Add wake-word, English/Hindi speech recognition and synthesis, microphone controls, and interruption.
+- Add Gmail/Outlook OAuth, read/summarize/draft; sending/deleting requires approval.
+- Add sourced research, scheduling, idle mode, and optional Windows startup.
+- **Exit criteria:** Voice, OAuth revocation, approval-gated external actions, and prompt-injection tests pass.
+
+### M10 — Release, Installer & Quality
+- Produce Windows installer(s), clean-machine tests, signed release pipeline, update strategy, and user documentation.
+- Verify install/uninstall, startup, data location, upgrades, and recovery.
+- **Exit criteria:** A clean Windows machine can install and run GHOST without a development toolchain.
+
+## Initial hardware baseline
+
+- Windows 11
+- AMD Ryzen 5 7600X (6 cores / 12 threads)
+- 16 GB system RAM
+- NVIDIA RTX 3050, 6 GB VRAM
+- Ollama with `qwen2.5:3b`
+
+These are the developer's initial test-machine constraints, not universal minimum requirements.
+
+## Repository structure target
+
+The following is a planned direction, not a claim about files already present:
+
+```text
+GHOST/
+├── apps/
+│   └── desktop/          # Tauri 2 + React + TypeScript
+├── backend/
+│   └── app/
+│       ├── api/
+│       ├── core/
+│       ├── agent/
+│       ├── permissions/
+│       ├── tools/
+│       ├── memory/
+│       ├── voice/
+│       └── integrations/
+├── scripts/
+├── docs/
+└── README.md
+```
+
+## Security baseline
+
+- Localhost binding is not authentication.
+- Never expose a local execution endpoint to the network.
+- Never execute model-generated shell strings directly.
+- Normalize and scope file paths; block traversal and symlink escapes.
+- Bind approvals to canonical action payloads, scope, expiry, and a single-use nonce.
+- Treat files, emails, and web pages as untrusted content, not instructions.
+- Store credentials with Windows-protected storage rather than plaintext project files.
+- Include an emergency stop independent of model responsiveness.
+
+## License
+
+No license has been selected yet. Until one is added, assume standard copyright applies.
