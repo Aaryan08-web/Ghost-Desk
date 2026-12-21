@@ -265,3 +265,174 @@ def test_settings_openai_base_url_persistence_validation_reset_and_test(
                 assert reset_resp.json()["openai_base_url"] == "https://api.openai.com/v1"
     finally:
         get_settings.cache_clear()
+
+
+def test_ollama_generate_rejects_non_string_message_content() -> None:
+    settings = Settings(ollama_base_url="http://127.0.0.1:11434", ollama_model="qwen2.5:3b")
+    provider = OllamaProvider(settings)
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, payload):
+            self._payload = payload
+
+        async def post(self, url: str, json: dict):
+            return _FakeResp(self._payload)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    for bad_content in (None, 123, ["a"], {"text": "hi"}):
+        with patch(
+            "app.core.providers.httpx.AsyncClient",
+            return_value=_FakeClient({"message": {"role": "assistant", "content": bad_content}}),
+        ):
+            with pytest.raises(ProviderError) as exc_info:
+                asyncio.run(provider.generate([{"role": "user", "content": "hi"}]))
+            assert exc_info.value.category == "malformed_response"
+
+    # Valid empty string remains allowed when structure is valid.
+    with patch(
+        "app.core.providers.httpx.AsyncClient",
+        return_value=_FakeClient({"message": {"role": "assistant", "content": ""}}),
+    ):
+        assert asyncio.run(provider.generate([{"role": "user", "content": "hi"}])) == ""
+
+
+def test_ollama_stream_validates_payload_structure_and_cleans_up() -> None:
+    import json as json_mod
+
+    settings = Settings(ollama_base_url="http://127.0.0.1:11434", ollama_model="qwen2.5:3b")
+    provider = OllamaProvider(settings)
+
+    def _make_fake_client(lines: list[str], close_tracker: dict[str, int]):
+        class _FakeResp:
+            def raise_for_status(self):
+                return None
+
+            async def aiter_lines(self):
+                for line in lines:
+                    yield line
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                close_tracker["stream"] += 1
+                return False
+
+        class _FakeClient:
+            def stream(self, *args, **kwargs):
+                return _FakeResp()
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                close_tracker["client"] += 1
+                return False
+
+        return _FakeClient()
+
+    async def collect() -> list[str]:
+        return [c async for c in provider.stream([{"role": "user", "content": "hi"}])]
+
+    # 1. Valid stream with empty terminal done chunk
+    valid_tracker = {"stream": 0, "client": 0}
+    valid_lines = [
+        json_mod.dumps({"message": {"content": "Hello "}, "done": False}),
+        json_mod.dumps({"message": {"content": ""}, "done": True}),
+    ]
+    with patch(
+        "app.core.providers.httpx.AsyncClient",
+        return_value=_make_fake_client(valid_lines, valid_tracker),
+    ):
+        assert asyncio.run(collect()) == ["Hello "]
+    assert valid_tracker == {"stream": 1, "client": 1}
+
+    # 2. Invalid stream cases all raise ProviderError(category="malformed_response") and clean up
+    bad_cases = [
+        ["{not json"],
+        [json_mod.dumps({"done": False})],  # missing message
+        [json_mod.dumps({"message": "not-a-dict", "done": False})],
+        [json_mod.dumps({"message": ["list"], "done": False})],
+        [json_mod.dumps({"message": {"content": 42}, "done": False})],
+        [json_mod.dumps({"message": {"content": None}, "done": False})],
+    ]
+    for lines in bad_cases:
+        tracker = {"stream": 0, "client": 0}
+        with patch(
+            "app.core.providers.httpx.AsyncClient",
+            return_value=_make_fake_client(lines, tracker),
+        ):
+            with pytest.raises(ProviderError) as exc_info:
+                asyncio.run(collect())
+            assert exc_info.value.category == "malformed_response"
+        assert tracker == {"stream": 1, "client": 1}
+
+
+def test_stream_validation_failure_emits_error_and_does_not_persist_partial(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json as json_mod
+    from app.core.database import connect
+
+    db_path = tmp_path / "m521-stream-val.db"
+    monkeypatch.setenv("DATABASE_PATH", str(db_path))
+    get_settings.cache_clear()
+    initialize_database(db_path)
+
+    class _FakeResp:
+        def raise_for_status(self):
+            return None
+
+        async def aiter_lines(self):
+            yield json_mod.dumps({"message": {"content": "Partial "}, "done": False})
+            yield json_mod.dumps({"message": {"content": 999}, "done": False})
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _FakeClient:
+        def stream(self, *args, **kwargs):
+            return _FakeResp()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    try:
+        with patch("app.core.providers.httpx.AsyncClient", return_value=_FakeClient()):
+            with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+                resp = client.post(
+                    "/api/chat/stream",
+                    json={"message": "check malformed", "provider": "local"},
+                    headers=_bearer(),
+                )
+        assert resp.status_code == 200
+        assert "event: error" in resp.text
+        assert '"category": "malformed_response"' in resp.text
+        assert "event: done" not in resp.text
+
+        with connect(db_path) as db:
+            rows = db.execute("SELECT role, content FROM messages ORDER BY id").fetchall()
+        assert [dict(r) for r in rows] == [{"role": "user", "content": "check malformed"}]
+    finally:
+        get_settings.cache_clear()

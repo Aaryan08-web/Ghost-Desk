@@ -302,7 +302,12 @@ class OllamaProvider(ModelProvider):
                         category="malformed_response",
                     )
                 content = message.get("content")
-                return content if isinstance(content, str) else ""
+                if not isinstance(content, str):
+                    raise ProviderError(
+                        "Local model response is missing valid text content.",
+                        category="malformed_response",
+                    )
+                return content
         except asyncio.CancelledError:
             raise
         except (ProviderError, httpx.HTTPError, ValueError) as exc:
@@ -338,12 +343,29 @@ class OllamaProvider(ModelProvider):
                                 "Local model reported an error during generation.",
                                 category="provider_error",
                             )
+                        is_done = payload.get("done") is True
+                        if "message" not in payload:
+                            if is_done:
+                                break
+                            raise ProviderError(
+                                "Local model returned an unexpected streaming payload.",
+                                category="malformed_response",
+                            )
                         message = payload.get("message")
-                        if isinstance(message, dict):
-                            content = message.get("content")
-                            if isinstance(content, str) and content:
-                                yield content
-                        if payload.get("done") is True:
+                        if not isinstance(message, dict):
+                            raise ProviderError(
+                                "Local model returned an invalid message structure.",
+                                category="malformed_response",
+                            )
+                        content = message.get("content")
+                        if not isinstance(content, str):
+                            raise ProviderError(
+                                "Local model returned invalid message content.",
+                                category="malformed_response",
+                            )
+                        if content:
+                            yield content
+                        if is_done:
                             break
         except asyncio.CancelledError:
             raise

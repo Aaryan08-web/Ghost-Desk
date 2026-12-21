@@ -193,7 +193,7 @@ GHOST stores conversations and messages in SQLite (`backend/app/core/database.py
   - `start`: `{"conversation_id": "...", "provider": "local|cloud", "request_id": "..."}`
   - `delta`: `{"text": "..."}`
   - `done`: `{"conversation_id": "...", "provider": "local|cloud", "status": "completed"}`
-  - `error`: `{"message": "..."}` (safe error message only; no API keys, tokens, or stack traces)
+  - `error`: `{"message": "...", "category": "..."}` (safe error message and category only; no API keys, tokens, or stack traces)
 - **Provider streaming:** `OllamaProvider.stream` reads Ollama's newline-delimited JSON stream (`stream: true`) and closes the HTTP stream cleanly. `OpenAIProvider.stream` consumes OpenAI streaming chat completions (`stream: true`) and closes the stream in `finally`.
 - **Persistence & cancellation:** user messages are persisted and the SQLite connection is closed before model streaming begins (no transaction is held open during generation). Completed assistant responses are persisted and bump `updated_at`. On client disconnect, `AbortController` cancel, or provider error, generation stops, the provider stream is closed, no incomplete assistant message is persisted as completed, and the UI keeps already-received partial text visible with a `Generation stopped` badge.
 - **Markdown security:** messages render via `react-markdown` and `remark-gfm` with **no** `rehype-raw` and **no** `dangerouslySetInnerHTML`, safe external links (`rel="noopener noreferrer"`), scrollable tables, and fenced code blocks with language labels and a Copy Code button.
@@ -224,11 +224,15 @@ Copy `backend/.env.example` to `backend/.env` (created automatically by `scripts
 ```env
 GHOST_DEFAULT_PROVIDER=local
 OPENAI_API_KEY=
+OPENAI_BASE_URL=https://api.openai.com/v1
 OPENAI_MODEL=gpt-4.1-mini
 OLLAMA_BASE_URL=http://127.0.0.1:11434
 OLLAMA_MODEL=qwen2.5:3b
+CONNECT_TIMEOUT_SECONDS=10
 REQUEST_TIMEOUT_SECONDS=90
 ```
+
+These values are configurable environment defaults. `OPENAI_BASE_URL` (along with the default provider, Ollama URL, and model names) can also be updated through **Settings** in the desktop application and persisted in SQLite (`app_settings`).
 
 For local inference, pull a model suitable for your hardware (for example `qwen2.5:3b`). Check GPU and VRAM using `nvidia-smi` rather than assuming VRAM capacity. Never put secrets in frontend files or commit `.env`.
 
