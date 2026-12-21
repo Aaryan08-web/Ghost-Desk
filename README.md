@@ -206,6 +206,15 @@ Open **Settings** from the left sidebar to manage General preferences, AI Provid
 - **Cloud API keys (Windows Credential Manager):** keys submitted through `PUT /api/settings/cloud-credentials` are stored natively via Windows Credential Manager (`Advapi32.dll` generic credential `GHOST_AI/openai_api_key`) and removed via `DELETE /api/settings/cloud-credentials`. Plaintext API keys are **never** written to SQLite, `.env`, logs, or returned to the frontend (which only sees `cloud_configured` and `cloud_key_source`). If OS secure storage is unavailable, the backend fails closed (`503`).
 - **Connection testing:** `POST /api/settings/test-provider` checks Ollama availability/models via `/api/tags` or verifies OpenAI connectivity via `models.list()`, returning safe user-friendly diagnostics.
 
+## Hardware Discovery & Runtime Diagnostics (M5.1)
+
+Open **Settings → Connection & Diagnostics** and click **Refresh Resources** to inspect read-only hardware and Ollama runtime telemetry via the authenticated `GET /api/runtime/diagnostics` endpoint (`backend/app/core/resource_monitor.py`).
+
+- **Host & process:** reports CPU name, physical/logical cores, platform/architecture, system RAM (`total_bytes`, `available_bytes`, `used_bytes`, `percent`), and the GHOST backend process PID/RSS without blocking FastAPI's event loop (`asyncio.to_thread`).
+- **GPU (optional):** queries `nvidia-smi` (when installed on `PATH`) with fixed arguments, `shell=False`, `CREATE_NO_WINDOW`, and a short timeout. Reports unavailable safely on non-NVIDIA systems.
+- **Ollama runtime:** queries `GET /api/version`, `/api/tags` (installed models), and `/api/ps` (currently loaded models with `size` and `size_vram`). Never infers a model is running from `/api/tags` alone.
+- **Limitations:** CPU utilization and per-process CPU% are intentionally reported as `null` to avoid blocking API requests with sleep sampling. M5.1 is strictly observational — automatic model loading/unloading/switching belongs to later M5 stages.
+
 ## Configure AI
 
 Copy `backend/.env.example` to `backend/.env` (created automatically by `scripts/install.ps1`) and adjust as needed:

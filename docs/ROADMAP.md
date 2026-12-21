@@ -10,7 +10,7 @@ This plan is the execution checklist for the repository README. Milestones are s
 | 2 | Reliable Desktop & Backend Runtime | Complete |
 | 3 | Secure API & Data Foundation | Complete |
 | 4 | Complete Desktop Chat Experience | Complete |
-| 5 | Hybrid AI Runtime & Resource Manager | Planned |
+| 5 | Hybrid AI Runtime & Resource Manager | In progress |
 | 6 | Safety Core, Permissions & Audit | Planned |
 | 7 | File & Software Project Intelligence | Planned |
 | 8 | Persistent Memory & Personalization | Planned |
@@ -74,12 +74,10 @@ Completed on `main` (M4.1, M4.2, and M4.3).
 - **M4.2 — Streaming Chat, Cancellation & Markdown:** added `POST /api/chat/stream` SSE endpoint (`start`, `delta`, `done`, `error`), `OllamaProvider.stream` and `OpenAIProvider.stream` with deterministic stream & client cleanup, disconnect/cancellation propagation without persisting incomplete assistant responses, Cancel generation button, incremental chunk-safe SSE parser (`apps/desktop/src/streaming.ts`), and safe `react-markdown` + `remark-gfm` rendering with structural fenced-code detection and Copy Code buttons (`apps/desktop/src/MarkdownMessage.tsx`).
 - **M4.3 — Settings & Final Chat Polish:** added SQLite migration v2 (`app_settings` table for non-secret preferences), Windows Credential Manager storage (`backend/app/core/credentials.py`, `GHOST_AI/openai_api_key`), authenticated settings & provider-test endpoints (`GET/PATCH /api/settings`, `POST /api/settings/reset`, `PUT/DELETE /api/settings/cloud-credentials`, `POST /api/settings/test-provider`), live effective-settings routing, and a 6-section desktop Settings panel (`apps/desktop/src/SettingsView.tsx`).
 
-## Next work item: M5 — Hybrid AI Runtime & Resource Manager
+## In progress: M5 — Hybrid AI Runtime & Resource Manager
 
-### M4 — Complete Desktop Chat Experience
-- Conversation list, create/switch/rename/delete, streaming, cancel, markdown/code display, robust error states, and settings.
-- Reflect actual provider configuration in the UI.
-- **Exit criteria:** Multiple conversations persist across restarts and chat controls work reliably.
+- **M5.1 — Hardware Discovery & Runtime Resource Diagnostics (Complete):** added `backend/app/core/resource_monitor.py`, authenticated read-only `GET /api/runtime/diagnostics`, and the **Hardware & Runtime Resources** panel in **Settings → Connection & Diagnostics** (`Refresh Resources`, CPU/RAM/GPU/Ollama installed vs. running model visibility).
+- **Planned stages:** M5.2, M5.3, and M5.4 (provider routing hardening, Ollama context & keep-alive controls, resource-aware model loading/unloading).
 
 ### M5 — Hybrid AI Runtime & Resource Manager
 - Improve local/cloud provider routing, compatible base URLs, timeouts, model discovery, and error handling.

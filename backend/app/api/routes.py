@@ -19,6 +19,7 @@ from app.core.credentials import (
 from app.core.database import connect
 from app.core.logging import get_logger
 from app.core.providers import ModelRouter, ProviderError
+from app.core.resource_monitor import collect_runtime_diagnostics
 from app.core.settings_store import (
     SETTING_DEFAULT_PROVIDER,
     SETTING_OLLAMA_BASE_URL,
@@ -308,6 +309,12 @@ async def public_config():
         "cloud_model": settings.openai_model,
         "cloud_configured": bool(settings.openai_api_key),
     }
+
+
+@router.get("/runtime/diagnostics")
+async def runtime_diagnostics():
+    effective = load_effective_settings()
+    return await collect_runtime_diagnostics(effective)
 
 
 @router.get("/settings")

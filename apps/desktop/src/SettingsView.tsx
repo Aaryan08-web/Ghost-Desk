@@ -44,6 +44,73 @@ type ProviderTestResult = {
   model_available: boolean
 }
 
+type RuntimeDiagnostics = {
+  timestamp: string
+  host: {
+    platform: string
+    platform_release: string | null
+    architecture: string | null
+    cpu: {
+      name: string | null
+      physical_cores: number | null
+      logical_cores: number | null
+      utilization_percent: number | null
+    }
+    memory: {
+      total_bytes: number | null
+      available_bytes: number | null
+      used_bytes: number | null
+      percent: number | null
+    }
+  }
+  process: {
+    pid: number
+    memory_rss_bytes: number | null
+    memory_percent: number | null
+    cpu_percent: number | null
+  }
+  gpu: {
+    available: boolean
+    source: string
+    status: string
+    message: string | null
+    devices: Array<{
+      name: string
+      vram_total_bytes: number | null
+      vram_used_bytes: number | null
+      vram_free_bytes: number | null
+      utilization_percent: number | null
+      temperature_c: number | null
+    }>
+  }
+  ollama: {
+    available: boolean
+    base_url: string
+    configured_model: string
+    status: string
+    message: string | null
+    version: string | null
+    installed_models: Array<{
+      name: string
+      size_bytes: number | null
+      family: string | null
+      parameter_size: string | null
+      quantization_level: string | null
+    }>
+    running_models: Array<{
+      name: string
+      size_bytes: number | null
+      size_vram_bytes: number | null
+      expires_at: string | null
+    }>
+  }
+}
+
+function formatGiB(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || Number.isNaN(bytes)) return '—'
+  return `${(bytes / (1024 ** 3)).toFixed(2)} GB`
+}
+
 type BackendDiag = {
   state: string
   message: string
@@ -104,6 +171,10 @@ export function SettingsView({
   const [cloudTest, setCloudTest] = useState<ProviderTestResult | null>(null)
   const [cloudTesting, setCloudTesting] = useState(false)
 
+  const [diagnostics, setDiagnostics] = useState<RuntimeDiagnostics | null>(null)
+  const [diagLoading, setDiagLoading] = useState(false)
+  const [diagError, setDiagError] = useState<string | null>(null)
+
   const [appVersion, setAppVersion] = useState('0.1.0')
 
   const applySnapshot = useCallback((data: SettingsSnapshot) => {
@@ -130,9 +201,33 @@ export function SettingsView({
     }
   }, [apiFetch, apiToken, applySnapshot])
 
+  const fetchDiagnostics = useCallback(async () => {
+    if (!apiToken) return
+    setDiagLoading(true)
+    setDiagError(null)
+    try {
+      const resp = await apiFetch('/runtime/diagnostics', apiToken)
+      const data = await resp.json().catch(() => null)
+      if (!resp.ok) throw new Error(data?.detail || `HTTP ${resp.status}`)
+      setDiagnostics(data as RuntimeDiagnostics)
+    } catch (err) {
+      setDiagError(
+        `Could not load runtime diagnostics: ${err instanceof Error ? err.message : 'Unknown error'}`,
+      )
+    } finally {
+      setDiagLoading(false)
+    }
+  }, [apiFetch, apiToken])
+
   useEffect(() => {
     void fetchSettings()
   }, [fetchSettings])
+
+  useEffect(() => {
+    if (section === 'diagnostics' && apiToken && !diagnostics && !diagLoading) {
+      void fetchDiagnostics()
+    }
+  }, [section, apiToken, diagnostics, diagLoading, fetchDiagnostics])
 
   useEffect(() => {
     if (!isTauri()) return
@@ -590,7 +685,117 @@ export function SettingsView({
               <button type="button" className="settingsBtn" disabled={!apiToken || loading} onClick={() => { void fetchSettings() }}>
                 <RefreshCw size={13}/> Refresh settings
               </button>
+              <button type="button" className="settingsBtn primary" disabled={!apiToken || diagLoading} onClick={() => { void fetchDiagnostics() }}>
+                <RefreshCw size={13}/> {diagLoading ? 'Refreshing…' : 'Refresh Resources'}
+              </button>
             </div>
+
+            <div className="diagHeader">
+              <h4>Hardware & Runtime Resources</h4>
+              {diagnostics && (
+                <span className="settingsMuted">
+                  Updated: {new Date(diagnostics.timestamp).toLocaleTimeString()}
+                </span>
+              )}
+            </div>
+
+            {diagError && (
+              <div className="settingsAlert error" role="alert">
+                <XCircle size={14}/> <span>{diagError}</span>
+              </div>
+            )}
+
+            {diagLoading && !diagnostics && <p className="settingsMuted">Inspecting system resources…</p>}
+
+            {diagnostics && (
+              <div className="diagGrid">
+                <div className="settingsCard">
+                  <div className="settingsCardHead"><Cpu size={15}/> <b>System</b></div>
+                  <p>CPU: <b>{diagnostics.host.cpu.name ?? 'Unavailable'}</b></p>
+                  <p>Cores: <b>{diagnostics.host.cpu.physical_cores ?? '—'} physical / {diagnostics.host.cpu.logical_cores ?? '—'} logical</b></p>
+                  <p>Platform: <b>{diagnostics.host.platform} {diagnostics.host.platform_release ?? ''} ({diagnostics.host.architecture ?? '—'})</b></p>
+                  <p>Backend RSS: <b>{formatGiB(diagnostics.process.memory_rss_bytes)}</b> (PID {diagnostics.process.pid})</p>
+                </div>
+
+                <div className="settingsCard">
+                  <div className="settingsCardHead"><Activity size={15}/> <b>Memory (RAM)</b></div>
+                  <p>Total: <b>{formatGiB(diagnostics.host.memory.total_bytes)}</b></p>
+                  <p>Used: <b>{formatGiB(diagnostics.host.memory.used_bytes)}</b> · Available: <b>{formatGiB(diagnostics.host.memory.available_bytes)}</b></p>
+                  <div className="diagBarWrap" aria-label={`RAM usage ${diagnostics.host.memory.percent ?? 0}%`}>
+                    <div className="diagBarFill" style={{ width: `${Math.min(100, Math.max(0, diagnostics.host.memory.percent ?? 0))}%` }} />
+                  </div>
+                  <p>Utilization: <b>{diagnostics.host.memory.percent !== null ? `${diagnostics.host.memory.percent}%` : 'Unavailable'}</b></p>
+                </div>
+
+                <div className="settingsCard">
+                  <div className="settingsCardHead"><ShieldCheck size={15}/> <b>GPU (NVIDIA)</b></div>
+                  {diagnostics.gpu.available && diagnostics.gpu.devices.length > 0 ? (
+                    diagnostics.gpu.devices.map((dev, idx) => {
+                      const vramPct =
+                        dev.vram_total_bytes && dev.vram_used_bytes !== null
+                          ? Math.round((dev.vram_used_bytes / dev.vram_total_bytes) * 1000) / 10
+                          : 0
+                      return (
+                        <div key={`${dev.name}-${idx}`} className="diagDevice">
+                          <p><b>{dev.name}</b></p>
+                          <p>VRAM: <b>{formatGiB(dev.vram_used_bytes)} / {formatGiB(dev.vram_total_bytes)}</b> (Free: {formatGiB(dev.vram_free_bytes)})</p>
+                          <div className="diagBarWrap" aria-label={`VRAM usage ${vramPct}%`}>
+                            <div className="diagBarFill" style={{ width: `${Math.min(100, Math.max(0, vramPct))}%` }} />
+                          </div>
+                          <p>
+                            Utilization: <b>{dev.utilization_percent !== null ? `${dev.utilization_percent}%` : '—'}</b>
+                            {' · '}Temp: <b>{dev.temperature_c !== null ? `${dev.temperature_c} °C` : '—'}</b>
+                          </p>
+                        </div>
+                      )
+                    })
+                  ) : (
+                    <p className="settingsMuted">{diagnostics.gpu.message ?? 'NVIDIA GPU telemetry unavailable.'}</p>
+                  )}
+                </div>
+
+                <div className="settingsCard">
+                  <div className="settingsCardHead"><Cpu size={15}/> <b>Ollama Runtime</b></div>
+                  <p>Status: <b>{diagnostics.ollama.available ? 'Connected' : 'Unavailable'}</b> · Version: <b>{diagnostics.ollama.version ?? '—'}</b></p>
+                  <p>Configured Model: <code>{diagnostics.ollama.configured_model}</code></p>
+                  {!diagnostics.ollama.available && diagnostics.ollama.message && (
+                    <p className="settingsMuted">{diagnostics.ollama.message}</p>
+                  )}
+                  <div className="diagSubList">
+                    <small>Installed Models ({diagnostics.ollama.installed_models.length})</small>
+                    {diagnostics.ollama.installed_models.length === 0 ? (
+                      <p className="settingsMuted">None detected.</p>
+                    ) : (
+                      diagnostics.ollama.installed_models.map(m => {
+                        const isConfigured = m.name === diagnostics.ollama.configured_model
+                        const isRunning = diagnostics.ollama.running_models.some(r => r.name === m.name)
+                        return (
+                          <div key={m.name} className="diagModelRow">
+                            <code>{m.name}</code>
+                            <span>{formatGiB(m.size_bytes)}</span>
+                            {isConfigured && <em className="diagTag">Default</em>}
+                            {isRunning && <em className="diagTag live">Loaded</em>}
+                          </div>
+                        )
+                      })
+                    )}
+                  </div>
+                  <div className="diagSubList">
+                    <small>Currently Running ({diagnostics.ollama.running_models.length})</small>
+                    {diagnostics.ollama.running_models.length === 0 ? (
+                      <p className="settingsMuted">No models currently loaded in memory.</p>
+                    ) : (
+                      diagnostics.ollama.running_models.map(r => (
+                        <div key={r.name} className="diagModelRow">
+                          <code>{r.name}</code>
+                          <span>RAM: {formatGiB(r.size_bytes)} · VRAM: {formatGiB(r.size_vram_bytes)}</span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
