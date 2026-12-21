@@ -4,9 +4,11 @@ import { Activity, AudioWaveform, BrainCircuit, Cpu, Globe2, MessageSquare, Mic,
 
 const API = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000/api'
 const POLL_INTERVAL_MS = 850
+const CONFIG_RETRY_DELAYS_MS = [500, 1000, 2000]
 
 type Message = { role: 'user' | 'assistant'; content: string }
 type LifecycleState = 'starting' | 'ready' | 'failed' | 'stopping' | 'stopped'
+type ConfigState = 'loading' | 'ready' | 'failed'
 type BackendStatus = {
   state: LifecycleState
   message: string
@@ -38,25 +40,25 @@ export default function App() {
     attempt: 0,
     retry_allowed: false,
   })
-  const [configReady, setConfigReady] = useState(false)
+  const [configState, setConfigState] = useState<ConfigState>('loading')
   const [modelInfo, setModelInfo] = useState('Loading model configuration')
   const [retrying, setRetrying] = useState(false)
-  const lastLoadedInstanceRef = useRef<string | null>(null)
-  const mountedRef = useRef(true)
+  const [configReloadToken, setConfigReloadToken] = useState(0)
 
-  const loadConfig = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const response = await fetch(`${API}/config`, { signal })
-      if (!response.ok) throw new Error('Config request failed')
-      const c = await response.json()
-      if (!mountedRef.current) return
-      setModelInfo(`Local: ${c.local_model} · Cloud: ${c.cloud_configured ? c.cloud_model : 'not configured'}`)
-      setConfigReady(true)
-    } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') return
-      if (!mountedRef.current) return
-      setModelInfo('Model configuration unavailable')
-      setConfigReady(false)
+  const mountedRef = useRef(true)
+  const configRunIdRef = useRef(0)
+  const configAbortRef = useRef<AbortController | null>(null)
+  const configTimerRef = useRef<number | null>(null)
+
+  const cancelPendingConfig = useCallback(() => {
+    configRunIdRef.current += 1
+    if (configTimerRef.current !== null) {
+      window.clearTimeout(configTimerRef.current)
+      configTimerRef.current = null
+    }
+    if (configAbortRef.current !== null) {
+      configAbortRef.current.abort()
+      configAbortRef.current = null
     }
   }, [])
 
@@ -71,16 +73,30 @@ export default function App() {
         try {
           const next = await invoke<BackendStatus>('backend_status')
           if (!mountedRef.current) return
-          setBackend(next)
+          setBackend(prev => {
+            if (
+              prev.state === next.state
+              && prev.message === next.message
+              && prev.pid === next.pid
+              && prev.instance_id === next.instance_id
+              && prev.attempt === next.attempt
+              && prev.retry_allowed === next.retry_allowed
+            ) {
+              return prev
+            }
+            return next
+          })
           if (next.state !== 'ready') {
-            setConfigReady(false)
-            lastLoadedInstanceRef.current = null
+            setConfigState('loading')
             if (next.state === 'starting') setModelInfo('Loading model configuration')
             else if (next.state === 'failed') setModelInfo('Backend unavailable')
+            else if (next.state === 'stopping') setModelInfo('Shutting down…')
+            else if (next.state === 'stopped') setModelInfo('Backend stopped')
           }
         } catch {
           if (!mountedRef.current) return
-          setConfigReady(false)
+          setConfigState('loading')
+          setModelInfo('Backend unavailable')
           setBackend(prev => ({
             ...prev,
             state: 'failed',
@@ -97,18 +113,27 @@ export default function App() {
         if (!res.ok) throw new Error('Unhealthy')
         const data = await res.json()
         if (!mountedRef.current) return
-        setBackend({
-          state: 'ready',
-          message: 'GHOST backend connected',
-          pid: null,
-          instance_id: data.instance_id ?? 'browser-dev',
-          attempt: 1,
-          retry_allowed: false,
+        const nextInstanceId = typeof data.instance_id === 'string' && data.instance_id.length > 0
+          ? data.instance_id
+          : 'browser-dev'
+        setBackend(prev => {
+          if (prev.state === 'ready' && prev.instance_id === nextInstanceId) {
+            return prev
+          }
+          return {
+            state: 'ready',
+            message: 'GHOST backend connected',
+            pid: null,
+            instance_id: nextInstanceId,
+            attempt: prev.attempt || 1,
+            retry_allowed: false,
+          }
         })
       } catch (error) {
         if (error instanceof DOMException && error.name === 'AbortError') return
         if (!mountedRef.current) return
-        setConfigReady(false)
+        setConfigState('loading')
+        setModelInfo('Backend unavailable')
         setBackend({
           state: 'failed',
           message: 'Could not reach GHOST backend on 127.0.0.1:8000.',
@@ -126,30 +151,80 @@ export default function App() {
       mountedRef.current = false
       abortController.abort()
       window.clearInterval(timer)
+      cancelPendingConfig()
     }
-  }, [])
+  }, [cancelPendingConfig])
 
   useEffect(() => {
+    // Cancel any in-flight request or scheduled retry whenever backend state/instance changes
+    // or the user explicitly retries configuration.
+    cancelPendingConfig()
     if (backend.state !== 'ready') return
-    const key = backend.instance_id ?? 'ready'
-    if (lastLoadedInstanceRef.current === key && configReady) return
-    lastLoadedInstanceRef.current = key
-    const controller = new AbortController()
-    void loadConfig(controller.signal)
-    return () => controller.abort()
-  }, [backend.state, backend.instance_id, configReady, loadConfig])
+
+    const runId = configRunIdRef.current
+    const targetInstanceId = backend.instance_id
+    setConfigState('loading')
+    setModelInfo('Loading model configuration')
+
+    const attemptLoad = async (retryIndex: number) => {
+      if (!mountedRef.current || configRunIdRef.current !== runId) return
+      const controller = new AbortController()
+      configAbortRef.current = controller
+
+      try {
+        const response = await fetch(`${API}/config`, { signal: controller.signal })
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        const c = await response.json()
+        if (!mountedRef.current || configRunIdRef.current !== runId) return
+        if (configAbortRef.current === controller) configAbortRef.current = null
+        if (!c || typeof c.local_model !== 'string') {
+          throw new Error('Malformed configuration response')
+        }
+        setModelInfo(`Local: ${c.local_model} · Cloud: ${c.cloud_configured ? c.cloud_model : 'not configured'}`)
+        setConfigState('ready')
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') return
+        if (!mountedRef.current || configRunIdRef.current !== runId) return
+        if (configAbortRef.current === controller) configAbortRef.current = null
+
+        if (retryIndex < CONFIG_RETRY_DELAYS_MS.length) {
+          const delayMs = CONFIG_RETRY_DELAYS_MS[retryIndex]
+          configTimerRef.current = window.setTimeout(() => {
+            configTimerRef.current = null
+            void attemptLoad(retryIndex + 1)
+          }, delayMs)
+          return
+        }
+
+        // Only mark failed if this run still owns the active backend instance.
+        if (targetInstanceId === backend.instance_id) {
+          setModelInfo('Model configuration unavailable')
+          setConfigState('failed')
+        }
+      }
+    }
+
+    void attemptLoad(0)
+
+    return () => {
+      cancelPendingConfig()
+    }
+  }, [backend.state, backend.instance_id, configReloadToken, cancelPendingConfig])
 
   async function retryConnection() {
     if (!isTauri() || retrying || !backend.retry_allowed) return
+    cancelPendingConfig()
     setRetrying(true)
     try {
       const next = await invoke<BackendStatus>('retry_backend')
       if (!mountedRef.current) return
       setBackend(next)
-      setConfigReady(false)
-      lastLoadedInstanceRef.current = null
+      setConfigState('loading')
+      setModelInfo('Loading model configuration')
     } catch (error) {
       if (!mountedRef.current) return
+      setConfigState('loading')
+      setModelInfo('Backend unavailable')
       setBackend(prev => ({
         ...prev,
         state: 'failed',
@@ -161,11 +236,31 @@ export default function App() {
     }
   }
 
-  const chatEnabled = backend.state === 'ready' && configReady
-  const statusLabel = backend.state === 'ready' && !configReady
-    ? 'Checking configuration…'
-    : STATE_LABELS[backend.state]
-  const statusClass = backend.state === 'ready' && !configReady ? 'starting' : backend.state
+  function retryConfiguration() {
+    if (backend.state !== 'ready' || configState !== 'failed') return
+    // Retry /api/config only; do not restart an already healthy backend.
+    setConfigReloadToken(token => token + 1)
+  }
+
+  const chatEnabled = backend.state === 'ready' && configState === 'ready'
+  const showConfigBanner = backend.state === 'ready' && configState !== 'ready'
+  const showBackendBanner = backend.state !== 'ready'
+
+  const statusLabel = backend.state !== 'ready'
+    ? STATE_LABELS[backend.state]
+    : configState === 'ready'
+      ? STATE_LABELS.ready
+      : configState === 'failed'
+        ? 'Configuration unavailable'
+        : 'Checking configuration…'
+
+  const statusClass = backend.state !== 'ready'
+    ? backend.state
+    : configState === 'ready'
+      ? 'ready'
+      : configState === 'failed'
+        ? 'failed'
+        : 'starting'
 
   async function send() {
     const value = text.trim()
@@ -194,7 +289,9 @@ export default function App() {
           ? 'Shutting down…'
           : backend.state === 'stopped'
             ? 'Backend stopped'
-            : 'Waiting for model configuration…'
+            : configState === 'failed'
+              ? 'Model configuration unavailable — retry configuration to continue'
+              : 'Waiting for model configuration…'
 
   return <main className="shell">
     <aside className="sidebar">
@@ -220,8 +317,8 @@ export default function App() {
       </section>
       <section className="chat">
         <div className="chathead"><div><b>Conversation</b><small>{modelInfo}</small></div><select value={provider} disabled={!chatEnabled} aria-label="AI provider" onChange={e => setProvider(e.target.value as 'local'|'cloud')}><option value="local">Local model</option><option value="cloud">Cloud model</option></select></div>
-        {!chatEnabled && (
-          <div className={`backendBanner ${statusClass}`} role="alert">
+        {showBackendBanner && (
+          <div className={`backendBanner ${backend.state}`} role="alert">
             <span>{backend.message}</span>
             {isTauri() && (backend.state === 'failed' || backend.state === 'stopped') && backend.retry_allowed && (
               <button
@@ -232,6 +329,21 @@ export default function App() {
                 aria-label="Retry backend connection"
               >
                 <RefreshCw size={13}/> {retrying ? 'Retrying…' : 'Retry connection'}
+              </button>
+            )}
+          </div>
+        )}
+        {showConfigBanner && (
+          <div className={`backendBanner ${configState === 'failed' ? 'failed' : 'starting'}`} role="alert">
+            <span>{configState === 'failed' ? 'Model configuration unavailable' : 'Loading model configuration…'}</span>
+            {configState === 'failed' && (
+              <button
+                type="button"
+                className="retryBtn"
+                onClick={retryConfiguration}
+                aria-label="Retry loading model configuration"
+              >
+                <RefreshCw size={13}/> Retry configuration
               </button>
             )}
           </div>
