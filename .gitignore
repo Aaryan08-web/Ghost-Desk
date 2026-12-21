@@ -1,0 +1,53 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+ENV/
+
+# Runtime data and logs
+*.db
+*.sqlite
+*.sqlite3
+data/
+logs/
+*.log
+
+# Node
+node_modules/
+dist/
+.vite/
+
+# Rust / Tauri
+target/
+**/src-tauri/target/
+**/src-tauri/resources/*.exe
+*.msi
+*.exe
+*.dmg
+*.AppImage
+
+# PyInstaller
+build/
+*.spec.bak
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
