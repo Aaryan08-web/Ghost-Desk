@@ -226,6 +226,16 @@ Open **Settings → Connection & Diagnostics → Model Lifecycle** for explicit,
 - **Unload (`POST /api/runtime/models/unload`):** requires a valid `/api/ps` preflight before returning `already_unloaded` (`502 runtime_state_unknown` if `/api/ps` fails). Sends `POST /api/chat` with `messages: []`, `stream: false`, `keep_alive: 0`, then verifies absence via a valid `/api/ps`. Unloading affects the **shared Ollama service** and may require other applications using that model to reload it.
 - **Concurrency:** `ModelLifecycleCoordinator` tracks active GHOST local generations (including full SSE stream lifetimes) and prevents conflicting load/unload operations while GHOST is generating locally. Cloud requests remain independent.
 
+## Structured Tool Registry & Typed Contracts (M6.1)
+
+GHOST's foundational tool contract layer lives in `backend/app/tools/` (`contracts.py` and `registry.py`).
+
+- **Trusted definitions only (`ToolDefinition`):** authored strictly in Python application code with an exact lowercase identifier (`^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$`), semantic version, description, explicit `ToolRiskLevel` (`read_only`, `reversible_write`, `external_side_effect`, `destructive`), typed `PermissionScope` enum set, strict `ToolArgumentModel` schema, and `enabled` flag.
+- **Immutable registry (`ToolRegistry`):** `ToolRegistry.from_definitions(...)` and `build_default_registry()` return frozen registries backed by read-only mappings. Unknown names, duplicate names, invalid identifiers, and non-`ToolDefinition` inputs are rejected.
+- **Strict argument validation:** `validate_arguments()` enforces a bounded JSON object envelope (no `NaN`/`Infinity`, no cyclic references, max depth `6`, max size `16 KiB`), validates against the tool's `ToolArgumentModel` (`extra="forbid"`, `strict=True`, `frozen=True`), strips submitted values from validation errors so secrets cannot leak, and always copies `version`, `risk_level`, and `required_scopes` from the trusted registry definition.
+- **Model cannot alter contracts:** the language model cannot register tools, attach handlers, or modify risk classifications or permission scopes.
+- **No tool execution in M6.1:** M6.1 defines contracts and validation only. No tools are registered in `build_default_registry()`, no execution endpoint or LLM tool-calling loop exists, and normal chat behavior is unchanged. The deny-by-default policy gateway, approvals, audit logs, and emergency stop belong to M6.2 and subsequent M6 stages.
+
 ## Configure AI
 
 Copy `backend/.env.example` to `backend/.env` (created automatically by `scripts/install.ps1`) and adjust as needed:

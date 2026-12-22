@@ -11,7 +11,7 @@ This plan is the execution checklist for the repository README. Milestones are s
 | 3 | Secure API & Data Foundation | Complete |
 | 4 | Complete Desktop Chat Experience | Complete |
 | 5 | Hybrid AI Runtime & Resource Manager | Complete |
-| 6 | Safety Core, Permissions & Audit | Planned |
+| 6 | Safety Core, Permissions & Audit | In Progress (M6.1 complete) |
 | 7 | File & Software Project Intelligence | Planned |
 | 8 | Persistent Memory & Personalization | Planned |
 | 9 | Voice, Integrations & Automation | Planned |
@@ -83,7 +83,10 @@ Completed on `main` (M5.1, M5.2, M5.2.1, M5.3, and M5.4).
 - **M5.3 — Ollama Context Window & Keep-Alive Controls:** added validated `ollama_num_ctx` (`512–32768`, default `4096`) and `ollama_keep_alive` (`0`, `-1`, or positive `ms`/`s`/`m`/`h`, default `5m`) across config, SQLite `app_settings`, API, shared `OllamaProvider._build_chat_payload()`, diagnostics, and **Settings → Local Model** UI.
 - **M5.4 — Resource-Aware Model Lifecycle Management:** added `backend/app/core/model_lifecycle.py` (`ModelLifecycleCoordinator`), authenticated `GET /api/runtime/models/assessment`, `POST /api/runtime/models/load`, and `POST /api/runtime/models/unload` (configured model only, `/api/ps` verification, `keep_alive=0` guard, shared-Ollama unload confirmation dialog, active local generation conflict protection).
 
-## Next work item: M6 — Safety Core, Permissions & Audit
+## In progress: M6 — Safety Core, Permissions & Audit
+
+- **M6.1 — Structured Tool Registry & Typed Contracts (Complete):** added `backend/app/tools/contracts.py` and `backend/app/tools/registry.py` with explicit `ToolRiskLevel` and `PermissionScope` enums, immutable `ToolDefinition` / `ToolMetadata` / `ValidatedToolCall` models, frozen `ToolRegistry`, strict JSON envelope and Pydantic validation (`extra="forbid"`, `strict=True`, depth/size bounds, sanitized errors), and `build_default_registry()` (empty, no execution path). No policy gateway, approval workflow, audit log, emergency stop, or tool execution is included yet.
+- **Upcoming M6 stages:** M6.2 deny-by-default policy gateway, exact-action expiring single-use approvals, execution audit logs, and emergency stop.
 
 ### M5 — Hybrid AI Runtime & Resource Manager
 - Improve local/cloud provider routing, compatible base URLs, timeouts, model discovery, and error handling.
