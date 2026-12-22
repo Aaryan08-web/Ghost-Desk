@@ -10,7 +10,7 @@ This plan is the execution checklist for the repository README. Milestones are s
 | 2 | Reliable Desktop & Backend Runtime | Complete |
 | 3 | Secure API & Data Foundation | Complete |
 | 4 | Complete Desktop Chat Experience | Complete |
-| 5 | Hybrid AI Runtime & Resource Manager | In progress |
+| 5 | Hybrid AI Runtime & Resource Manager | Complete |
 | 6 | Safety Core, Permissions & Audit | Planned |
 | 7 | File & Software Project Intelligence | Planned |
 | 8 | Persistent Memory & Personalization | Planned |
@@ -74,12 +74,16 @@ Completed on `main` (M4.1, M4.2, and M4.3).
 - **M4.2 — Streaming Chat, Cancellation & Markdown:** added `POST /api/chat/stream` SSE endpoint (`start`, `delta`, `done`, `error`), `OllamaProvider.stream` and `OpenAIProvider.stream` with deterministic stream & client cleanup, disconnect/cancellation propagation without persisting incomplete assistant responses, Cancel generation button, incremental chunk-safe SSE parser (`apps/desktop/src/streaming.ts`), and safe `react-markdown` + `remark-gfm` rendering with structural fenced-code detection and Copy Code buttons (`apps/desktop/src/MarkdownMessage.tsx`).
 - **M4.3 — Settings & Final Chat Polish:** added SQLite migration v2 (`app_settings` table for non-secret preferences), Windows Credential Manager storage (`backend/app/core/credentials.py`, `GHOST_AI/openai_api_key`), authenticated settings & provider-test endpoints (`GET/PATCH /api/settings`, `POST /api/settings/reset`, `PUT/DELETE /api/settings/cloud-credentials`, `POST /api/settings/test-provider`), live effective-settings routing, and a 6-section desktop Settings panel (`apps/desktop/src/SettingsView.tsx`).
 
-## In progress: M5 — Hybrid AI Runtime & Resource Manager
+## Completed milestone: M5 — Hybrid AI Runtime & Resource Manager
 
-- **M5.1 — Hardware Discovery & Runtime Resource Diagnostics (Complete):** added `backend/app/core/resource_monitor.py`, authenticated read-only `GET /api/runtime/diagnostics`, and the **Hardware & Runtime Resources** panel in **Settings → Connection & Diagnostics** (`Refresh Resources`, CPU/RAM/GPU/Ollama installed vs. running model visibility).
-- **M5.2 — Provider Runtime Reliability & Endpoint Configuration (Complete):** fixed M5.1 Ollama diagnostic non-200 handling (`status: "http_error"` / `"partial"` for `/api/ps` failures), added explicit categorized error handling for Ollama and OpenAI (`openai 2.54.0` exceptions), split `connect_timeout_seconds` (`10s`) vs. `request_timeout_seconds` (`90s`) via `httpx.Timeout`, added validated non-secret `openai_base_url` (default `https://api.openai.com/v1`) across config/settings/provider tests/UI, and verified strict explicit provider routing with no silent local-to-cloud fallback.
-- **M5.3 — Ollama Context Window & Keep-Alive Controls (Complete):** added validated `ollama_num_ctx` (`512–32768`, default `4096`) and `ollama_keep_alive` (`0`, `-1`, or positive `ms`/`s`/`m`/`h` duration, default `5m`) across Pydantic config, SQLite `app_settings` (no new migration), `GET/PATCH /api/settings`, `POST /api/settings/reset`, shared `OllamaProvider._build_chat_payload()` for both `generate()` and `stream()`, diagnostics display, and **Settings → Local Model** UI controls (with indefinite-retention memory warning).
-- **Planned stage:** M5.4 (resource-aware model loading/unloading).
+Completed on `main` (M5.1, M5.2, M5.2.1, M5.3, and M5.4).
+
+- **M5.1 — Hardware Discovery & Runtime Resource Diagnostics:** added `backend/app/core/resource_monitor.py`, authenticated read-only `GET /api/runtime/diagnostics`, and the **Hardware & Runtime Resources** panel in **Settings → Connection & Diagnostics**.
+- **M5.2 & M5.2.1 — Provider Runtime Reliability, Endpoint Configuration & Stream Validation:** fixed Ollama diagnostic non-200 handling, added explicit categorized errors for Ollama and OpenAI (`openai 2.54.0`), split `connect_timeout_seconds` (`10s`) vs. `request_timeout_seconds` (`90s`), added validated `openai_base_url`, enforced strict no-silent-fallback routing, and hardened Ollama `generate()`/`stream()` validation against malformed payloads.
+- **M5.3 — Ollama Context Window & Keep-Alive Controls:** added validated `ollama_num_ctx` (`512–32768`, default `4096`) and `ollama_keep_alive` (`0`, `-1`, or positive `ms`/`s`/`m`/`h`, default `5m`) across config, SQLite `app_settings`, API, shared `OllamaProvider._build_chat_payload()`, diagnostics, and **Settings → Local Model** UI.
+- **M5.4 — Resource-Aware Model Lifecycle Management:** added `backend/app/core/model_lifecycle.py` (`ModelLifecycleCoordinator`), authenticated `GET /api/runtime/models/assessment`, `POST /api/runtime/models/load`, and `POST /api/runtime/models/unload` (configured model only, `/api/ps` verification, `keep_alive=0` guard, shared-Ollama unload confirmation dialog, active local generation conflict protection).
+
+## Next work item: M6 — Safety Core, Permissions & Audit
 
 ### M5 — Hybrid AI Runtime & Resource Manager
 - Improve local/cloud provider routing, compatible base URLs, timeouts, model discovery, and error handling.

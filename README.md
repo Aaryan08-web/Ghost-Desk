@@ -217,6 +217,15 @@ Open **Settings → Connection & Diagnostics** and click **Refresh Resources** t
 - **Ollama runtime:** queries `GET /api/version`, `/api/tags` (installed models), and `/api/ps` (currently loaded models with `size` and `size_vram`). Never infers a model is running from `/api/tags` alone.
 - **Limitations:** CPU utilization and per-process CPU% are intentionally reported as `null` to avoid blocking API requests with sleep sampling. M5.1 is strictly observational — automatic model loading/unloading/switching belongs to later M5 stages.
 
+## Model Lifecycle Management (M5.4)
+
+Open **Settings → Connection & Diagnostics → Model Lifecycle** for explicit, user-triggered control over the configured Ollama model:
+
+- **Assessment (`GET /api/runtime/models/assessment`):** reports host RAM, optional NVIDIA VRAM, Ollama installed vs. loaded status, configured `num_ctx`/`keep_alive`, and advisory warnings. Model disk `size` from `/api/tags` is never treated as a guaranteed inference memory requirement.
+- **Load (`POST /api/runtime/models/load`):** operates strictly on the configured local model (never accepts arbitrary model names and never runs `ollama pull`). Sends `POST /api/chat` with `messages: []`, `stream: false`, configured `options.num_ctx`, and configured `keep_alive`, then verifies presence via `/api/ps`. Refuses persistent loading when `keep_alive` is `0`.
+- **Unload (`POST /api/runtime/models/unload`):** sends `POST /api/chat` with `messages: []`, `stream: false`, `keep_alive: 0`, then verifies absence via `/api/ps`. Unloading affects the **shared Ollama service** and may require other applications using that model to reload it.
+- **Concurrency:** `ModelLifecycleCoordinator` tracks active GHOST local generations (including full SSE stream lifetimes) and prevents conflicting load/unload operations while GHOST is generating locally. Cloud requests remain independent.
+
 ## Configure AI
 
 Copy `backend/.env.example` to `backend/.env` (created automatically by `scripts/install.ps1`) and adjust as needed:

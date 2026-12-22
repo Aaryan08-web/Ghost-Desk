@@ -119,6 +119,39 @@ function formatGiB(bytes: number | null | undefined): string {
   return `${(bytes / (1024 ** 3)).toFixed(2)} GB`
 }
 
+type ModelAssessment = {
+  timestamp: string
+  status: string
+  configured_model: string
+  configured_num_ctx: number
+  configured_keep_alive: string
+  ollama_available: boolean
+  ollama_status: string | null
+  installed: boolean
+  loaded: boolean
+  total_ram_bytes: number | null
+  available_ram_bytes: number | null
+  ram_percent: number | null
+  gpu_available: boolean
+  gpu_name: string | null
+  total_vram_bytes: number | null
+  available_vram_bytes: number | null
+  active_local_generations: number
+  lifecycle_operation: string | null
+  can_load: boolean
+  can_unload: boolean
+  recommendation: string
+  warnings: string[]
+}
+
+type LifecycleResult = {
+  ok: boolean
+  status: string
+  configured_model: string
+  loaded: boolean
+  message: string
+}
+
 type BackendDiag = {
   state: string
   message: string
@@ -186,6 +219,12 @@ export function SettingsView({
   const [diagLoading, setDiagLoading] = useState(false)
   const [diagError, setDiagError] = useState<string | null>(null)
 
+  const [assessment, setAssessment] = useState<ModelAssessment | null>(null)
+  const [assessLoading, setAssessLoading] = useState(false)
+  const [lifecycleBusy, setLifecycleBusy] = useState(false)
+  const [lifecycleFeedback, setLifecycleFeedback] = useState<LifecycleResult | null>(null)
+  const [confirmUnloadOpen, setConfirmUnloadOpen] = useState(false)
+
   const [appVersion, setAppVersion] = useState('0.1.0')
 
   const applySnapshot = useCallback((data: SettingsSnapshot) => {
@@ -233,6 +272,93 @@ export function SettingsView({
     }
   }, [apiFetch, apiToken])
 
+  const fetchAssessment = useCallback(async () => {
+    if (!apiToken) return
+    setAssessLoading(true)
+    try {
+      const resp = await apiFetch('/runtime/models/assessment', apiToken)
+      const data = await resp.json().catch(() => null)
+      if (!resp.ok) throw new Error(data?.detail || data?.message || `HTTP ${resp.status}`)
+      setAssessment(data as ModelAssessment)
+    } catch (err) {
+      setLifecycleFeedback({
+        ok: false,
+        status: 'error',
+        configured_model: ollamaModel,
+        loaded: false,
+        message: `Could not assess resources: ${err instanceof Error ? err.message : 'Unknown error'}`,
+      })
+    } finally {
+      setAssessLoading(false)
+    }
+  }, [apiFetch, apiToken, ollamaModel])
+
+  async function handleLoadModel() {
+    if (!apiToken || lifecycleBusy) return
+    setLifecycleBusy(true)
+    setLifecycleFeedback(null)
+    setConfirmUnloadOpen(false)
+    try {
+      const resp = await apiFetch('/runtime/models/load', apiToken, { method: 'POST' })
+      const data = await resp.json().catch(() => null)
+      if (data && typeof data.message === 'string') {
+        setLifecycleFeedback(data as LifecycleResult)
+      } else {
+        setLifecycleFeedback({
+          ok: false,
+          status: 'error',
+          configured_model: ollamaModel,
+          loaded: false,
+          message: `Load request failed (HTTP ${resp.status}).`,
+        })
+      }
+      await Promise.all([fetchAssessment(), fetchDiagnostics()])
+    } catch (err) {
+      setLifecycleFeedback({
+        ok: false,
+        status: 'error',
+        configured_model: ollamaModel,
+        loaded: false,
+        message: err instanceof Error ? err.message : 'Load request failed.',
+      })
+    } finally {
+      setLifecycleBusy(false)
+    }
+  }
+
+  async function handleConfirmUnload() {
+    if (!apiToken || lifecycleBusy) return
+    setLifecycleBusy(true)
+    setLifecycleFeedback(null)
+    setConfirmUnloadOpen(false)
+    try {
+      const resp = await apiFetch('/runtime/models/unload', apiToken, { method: 'POST' })
+      const data = await resp.json().catch(() => null)
+      if (data && typeof data.message === 'string') {
+        setLifecycleFeedback(data as LifecycleResult)
+      } else {
+        setLifecycleFeedback({
+          ok: false,
+          status: 'error',
+          configured_model: ollamaModel,
+          loaded: true,
+          message: `Unload request failed (HTTP ${resp.status}).`,
+        })
+      }
+      await Promise.all([fetchAssessment(), fetchDiagnostics()])
+    } catch (err) {
+      setLifecycleFeedback({
+        ok: false,
+        status: 'error',
+        configured_model: ollamaModel,
+        loaded: true,
+        message: err instanceof Error ? err.message : 'Unload request failed.',
+      })
+    } finally {
+      setLifecycleBusy(false)
+    }
+  }
+
   useEffect(() => {
     void fetchSettings()
   }, [fetchSettings])
@@ -241,7 +367,10 @@ export function SettingsView({
     if (section === 'diagnostics' && apiToken && !diagnostics && !diagLoading) {
       void fetchDiagnostics()
     }
-  }, [section, apiToken, diagnostics, diagLoading, fetchDiagnostics])
+    if (section === 'diagnostics' && apiToken && !assessment && !assessLoading) {
+      void fetchAssessment()
+    }
+  }, [section, apiToken, diagnostics, diagLoading, fetchDiagnostics, assessment, assessLoading, fetchAssessment])
 
   useEffect(() => {
     if (!isTauri()) return
@@ -881,6 +1010,96 @@ export function SettingsView({
                         </div>
                       ))
                     )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="diagHeader">
+              <h4>Model Lifecycle</h4>
+              {assessment && (
+                <span className="settingsMuted">
+                  Status: <b>{assessment.status}</b>
+                </span>
+              )}
+            </div>
+
+            {lifecycleFeedback && (
+              <div className={`settingsAlert ${lifecycleFeedback.ok ? 'ok' : 'error'}`} role="status">
+                {lifecycleFeedback.ok ? <CheckCircle2 size={14}/> : <XCircle size={14}/>}
+                <span>{lifecycleFeedback.message}</span>
+              </div>
+            )}
+
+            {assessment && (
+              <div className="settingsCard">
+                <div className="settingsInfoGrid">
+                  <div><small>Configured Model</small><b>{assessment.configured_model}</b></div>
+                  <div><small>Installed</small><b>{assessment.installed ? 'Yes' : 'Missing'}</b></div>
+                  <div><small>Currently Loaded</small><b>{assessment.loaded ? 'Loaded' : 'Not loaded'}</b></div>
+                  <div><small>Context / Keep-Alive</small><b>{assessment.configured_num_ctx} / {assessment.configured_keep_alive}</b></div>
+                  <div><small>Available RAM</small><b>{formatGiB(assessment.available_ram_bytes)}{assessment.ram_percent !== null ? ` (${assessment.ram_percent}% used)` : ''}</b></div>
+                  <div><small>GPU VRAM</small><b>{assessment.gpu_available ? `${formatGiB(assessment.available_vram_bytes)} free / ${formatGiB(assessment.total_vram_bytes)}` : 'Unavailable'}</b></div>
+                </div>
+                <p><b>Recommendation:</b> {assessment.recommendation}</p>
+                {assessment.warnings.length > 0 && (
+                  <ul className="diagWarnings">
+                    {assessment.warnings.map((w, idx) => <li key={idx}>{w}</li>)}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            <div className="settingsActions">
+              <button
+                type="button"
+                className="settingsBtn"
+                disabled={!apiToken || assessLoading || lifecycleBusy}
+                onClick={() => { void fetchAssessment() }}
+              >
+                <RefreshCw size={13}/> {assessLoading ? 'Assessing…' : 'Assess Resources'}
+              </button>
+              <button
+                type="button"
+                className="settingsBtn primary"
+                disabled={!apiToken || lifecycleBusy || !assessment?.can_load}
+                onClick={() => { void handleLoadModel() }}
+              >
+                <Cpu size={13}/> {lifecycleBusy ? 'Working…' : 'Load Configured Model'}
+              </button>
+              <button
+                type="button"
+                className="settingsBtn danger"
+                disabled={!apiToken || lifecycleBusy || !assessment?.can_unload}
+                onClick={() => setConfirmUnloadOpen(true)}
+              >
+                <Trash2 size={13}/> Unload Configured Model
+              </button>
+            </div>
+
+            {confirmUnloadOpen && (
+              <div className="settingsAlert error" role="alertdialog" aria-label="Confirm model unload">
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', width: '100%' }}>
+                  <span>
+                    Unloading this model affects the shared Ollama service. Other applications using this model may need to load it again.
+                  </span>
+                  <div className="settingsActions">
+                    <button
+                      type="button"
+                      className="settingsBtn danger"
+                      disabled={lifecycleBusy}
+                      onClick={() => { void handleConfirmUnload() }}
+                    >
+                      Confirm Unload
+                    </button>
+                    <button
+                      type="button"
+                      className="settingsBtn"
+                      disabled={lifecycleBusy}
+                      onClick={() => setConfirmUnloadOpen(false)}
+                    >
+                      Cancel
+                    </button>
                   </div>
                 </div>
               </div>

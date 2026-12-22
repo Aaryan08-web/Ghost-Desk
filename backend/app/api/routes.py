@@ -5,7 +5,7 @@ import json
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 import httpx
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field, field_validator
@@ -18,6 +18,13 @@ from app.core.credentials import (
 )
 from app.core.database import connect
 from app.core.logging import get_logger
+from app.core.model_lifecycle import (
+    LifecycleBusyError,
+    assess_configured_model,
+    lifecycle_coordinator,
+    load_configured_model,
+    unload_configured_model,
+)
 from app.core.providers import (
     ModelRouter,
     ProviderError,
@@ -353,6 +360,26 @@ async def runtime_diagnostics():
     return await collect_runtime_diagnostics(effective)
 
 
+@router.get("/runtime/models/assessment")
+async def runtime_model_assessment():
+    effective = load_effective_settings()
+    return await assess_configured_model(effective)
+
+
+@router.post("/runtime/models/load")
+async def runtime_model_load():
+    effective = load_effective_settings()
+    http_status, body = await load_configured_model(effective)
+    return JSONResponse(status_code=http_status, content=body)
+
+
+@router.post("/runtime/models/unload")
+async def runtime_model_unload():
+    effective = load_effective_settings()
+    http_status, body = await unload_configured_model(effective)
+    return JSONResponse(status_code=http_status, content=body)
+
+
 @router.get("/settings")
 async def get_app_settings():
     return build_public_settings_snapshot()
@@ -569,10 +596,19 @@ async def chat(request: ChatRequest):
     messages = _build_chat_messages(history, provider_name, active_model, request.message)
 
     try:
-        answer, provider = await ModelRouter(settings).generate(
-            messages,
-            selected_provider,
-        )
+        if selected_provider == "local":
+            async with lifecycle_coordinator.local_generation():
+                answer, provider = await ModelRouter(settings).generate(
+                    messages,
+                    selected_provider,
+                )
+        else:
+            answer, provider = await ModelRouter(settings).generate(
+                messages,
+                selected_provider,
+            )
+    except LifecycleBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ProviderError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -607,7 +643,9 @@ async def chat_stream(request: ChatRequest, http_request: Request):
         provider_stream: AsyncIterator[str] | None = None
         chunks: list[str] = []
         cancelled = False
-        try:
+
+        async def _run_stream() -> AsyncIterator[str]:
+            nonlocal provider_stream, cancelled
             resolved_provider, provider_stream = ModelRouter(settings).stream(
                 messages,
                 selected_provider,
@@ -641,6 +679,20 @@ async def chat_stream(request: ChatRequest, http_request: Request):
                     "provider": resolved_provider,
                     "status": "completed",
                 },
+            )
+
+        try:
+            if selected_provider == "local":
+                async with lifecycle_coordinator.local_generation():
+                    async for frame in _run_stream():
+                        yield frame
+            else:
+                async for frame in _run_stream():
+                    yield frame
+        except LifecycleBusyError as exc:
+            yield format_sse_event(
+                "error",
+                {"message": str(exc), "category": "busy"},
             )
         except asyncio.CancelledError:
             cancelled = True
