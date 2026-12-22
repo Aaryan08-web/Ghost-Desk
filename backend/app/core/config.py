@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Mapping
 
@@ -12,6 +13,33 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parents[2]
 APP_DATA_DIR_NAME = "GHOST"
+
+MIN_OLLAMA_NUM_CTX = 512
+MAX_OLLAMA_NUM_CTX = 32768
+DEFAULT_OLLAMA_NUM_CTX = 4096
+DEFAULT_OLLAMA_KEEP_ALIVE = "5m"
+_OLLAMA_DURATION_RE = re.compile(r"^([0-9]+)(ms|s|m|h)$")
+
+
+def validate_ollama_keep_alive(value: object) -> str:
+    """Validate Ollama ``keep_alive`` duration strings.
+
+    Accepts ``"0"`` (unload immediately), ``"-1"`` (keep loaded indefinitely),
+    or a positive integer duration with unit ``ms``, ``s``, ``m``, or ``h``.
+    """
+    if value is None or isinstance(value, bool):
+        raise ValueError("Keep-alive must be '0', '-1', or a positive duration (e.g. '5m').")
+    cleaned = str(value).strip()
+    if not cleaned:
+        raise ValueError("Keep-alive must not be empty.")
+    if cleaned in ("0", "-1"):
+        return cleaned
+    match = _OLLAMA_DURATION_RE.match(cleaned)
+    if match and int(match.group(1)) > 0:
+        return cleaned
+    raise ValueError(
+        "Keep-alive must be '0', '-1', or a positive duration using ms, s, m, or h (e.g. '10s', '5m', '1h')."
+    )
 
 
 @dataclass(frozen=True)
@@ -114,6 +142,12 @@ class Settings(BaseSettings):
     openai_model: str = "gpt-4.1-mini"
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen2.5:3b"
+    ollama_num_ctx: int = Field(
+        default=DEFAULT_OLLAMA_NUM_CTX,
+        ge=MIN_OLLAMA_NUM_CTX,
+        le=MAX_OLLAMA_NUM_CTX,
+    )
+    ollama_keep_alive: str = DEFAULT_OLLAMA_KEEP_ALIVE
     connect_timeout_seconds: float = Field(default=10.0, gt=0.0, le=60.0)
     request_timeout_seconds: float = Field(default=90.0, gt=0.0, le=600.0)
 
@@ -121,6 +155,11 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @field_validator("ollama_keep_alive", mode="before")
+    @classmethod
+    def _validate_keep_alive(cls, value: object) -> str:
+        return validate_ollama_keep_alive(value)
 
     @field_validator("ghost_instance_id", "ghost_api_token", mode="before")
     @classmethod

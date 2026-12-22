@@ -4,7 +4,13 @@ from pathlib import Path
 import re
 from urllib.parse import urlparse
 
-from app.core.config import Settings, get_settings
+from app.core.config import (
+    MAX_OLLAMA_NUM_CTX,
+    MIN_OLLAMA_NUM_CTX,
+    Settings,
+    get_settings,
+    validate_ollama_keep_alive,
+)
 from app.core.credentials import (
     CredentialStore,
     CredentialStoreError,
@@ -21,6 +27,8 @@ _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 SETTING_DEFAULT_PROVIDER = "default_provider"
 SETTING_OLLAMA_BASE_URL = "ollama_base_url"
 SETTING_OLLAMA_MODEL = "ollama_model"
+SETTING_OLLAMA_NUM_CTX = "ollama_num_ctx"
+SETTING_OLLAMA_KEEP_ALIVE = "ollama_keep_alive"
 SETTING_OPENAI_BASE_URL = "openai_base_url"
 SETTING_OPENAI_MODEL = "openai_model"
 
@@ -29,6 +37,8 @@ ALLOWED_SETTING_KEYS = frozenset(
         SETTING_DEFAULT_PROVIDER,
         SETTING_OLLAMA_BASE_URL,
         SETTING_OLLAMA_MODEL,
+        SETTING_OLLAMA_NUM_CTX,
+        SETTING_OLLAMA_KEEP_ALIVE,
         SETTING_OPENAI_BASE_URL,
         SETTING_OPENAI_MODEL,
     }
@@ -64,6 +74,16 @@ def validate_ollama_base_url(value: str) -> str:
 
 def validate_openai_base_url(value: str) -> str:
     return _validate_http_base_url(value, "OpenAI-compatible base URL")
+
+
+def validate_ollama_num_ctx(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("Context window must be an integer.")
+    if value < MIN_OLLAMA_NUM_CTX or value > MAX_OLLAMA_NUM_CTX:
+        raise ValueError(
+            f"Context window must be between {MIN_OLLAMA_NUM_CTX} and {MAX_OLLAMA_NUM_CTX} tokens."
+        )
+    return value
 
 
 def validate_model_name(value: str, field_label: str) -> str:
@@ -168,13 +188,23 @@ def load_effective_settings(
         credential_store=credential_store,
     )
 
-    updates: dict[str, str] = {"openai_api_key": api_key}
+    updates: dict[str, object] = {"openai_api_key": api_key}
     if SETTING_DEFAULT_PROVIDER in prefs:
         updates["ghost_default_provider"] = prefs[SETTING_DEFAULT_PROVIDER]
     if SETTING_OLLAMA_BASE_URL in prefs:
         updates["ollama_base_url"] = prefs[SETTING_OLLAMA_BASE_URL]
     if SETTING_OLLAMA_MODEL in prefs:
         updates["ollama_model"] = prefs[SETTING_OLLAMA_MODEL]
+    if SETTING_OLLAMA_NUM_CTX in prefs:
+        try:
+            updates["ollama_num_ctx"] = validate_ollama_num_ctx(int(prefs[SETTING_OLLAMA_NUM_CTX]))
+        except ValueError:
+            pass
+    if SETTING_OLLAMA_KEEP_ALIVE in prefs:
+        try:
+            updates["ollama_keep_alive"] = validate_ollama_keep_alive(prefs[SETTING_OLLAMA_KEEP_ALIVE])
+        except ValueError:
+            pass
     if SETTING_OPENAI_BASE_URL in prefs:
         updates["openai_base_url"] = prefs[SETTING_OPENAI_BASE_URL]
     if SETTING_OPENAI_MODEL in prefs:
@@ -203,6 +233,8 @@ def build_public_settings_snapshot(
         "default_provider": effective.ghost_default_provider,
         "ollama_base_url": effective.ollama_base_url,
         "ollama_model": effective.ollama_model,
+        "ollama_num_ctx": effective.ollama_num_ctx,
+        "ollama_keep_alive": effective.ollama_keep_alive,
         "openai_base_url": effective.openai_base_url,
         "openai_model": effective.openai_model,
         "cloud_configured": bool(effective.openai_api_key),
@@ -213,6 +245,8 @@ def build_public_settings_snapshot(
             "default_provider": base_settings.ghost_default_provider,
             "ollama_base_url": base_settings.ollama_base_url,
             "ollama_model": base_settings.ollama_model,
+            "ollama_num_ctx": base_settings.ollama_num_ctx,
+            "ollama_keep_alive": base_settings.ollama_keep_alive,
             "openai_base_url": base_settings.openai_base_url,
             "openai_model": base_settings.openai_model,
         },

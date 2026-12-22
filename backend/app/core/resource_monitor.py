@@ -383,9 +383,15 @@ async def discover_ollama_runtime(
     base_url: str,
     configured_model: str,
     *,
+    configured_num_ctx: int | None = None,
+    configured_keep_alive: str | None = None,
     timeout_s: float = OLLAMA_DIAGNOSTICS_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     clean_url = base_url.rstrip("/")
+    config_fields = {
+        "configured_num_ctx": configured_num_ctx,
+        "configured_keep_alive": configured_keep_alive,
+    }
     try:
         async with httpx.AsyncClient(timeout=timeout_s) as client:
             version_resp, tags_resp, ps_resp = await asyncio.gather(
@@ -399,6 +405,7 @@ async def discover_ollama_runtime(
             "available": False,
             "base_url": clean_url,
             "configured_model": configured_model,
+            **config_fields,
             "status": "timeout",
             "message": "Timed out connecting to Ollama.",
             "version": None,
@@ -410,6 +417,7 @@ async def discover_ollama_runtime(
             "available": False,
             "base_url": clean_url,
             "configured_model": configured_model,
+            **config_fields,
             "status": "unreachable",
             "message": "Could not reach Ollama at the configured URL.",
             "version": None,
@@ -440,6 +448,7 @@ async def discover_ollama_runtime(
                 "available": False,
                 "base_url": clean_url,
                 "configured_model": configured_model,
+                **config_fields,
                 "status": "timeout",
                 "message": "Timed out connecting to Ollama.",
                 "version": None,
@@ -452,6 +461,7 @@ async def discover_ollama_runtime(
                 "available": False,
                 "base_url": clean_url,
                 "configured_model": configured_model,
+                **config_fields,
                 "status": "http_error",
                 "message": f"Ollama endpoint returned HTTP {http_code}.",
                 "version": None,
@@ -462,6 +472,7 @@ async def discover_ollama_runtime(
             "available": False,
             "base_url": clean_url,
             "configured_model": configured_model,
+            **config_fields,
             "status": "unreachable",
             "message": "Could not reach Ollama at the configured URL.",
             "version": None,
@@ -505,6 +516,7 @@ async def discover_ollama_runtime(
         "available": True,
         "base_url": clean_url,
         "configured_model": configured_model,
+        **config_fields,
         "status": status_label,
         "ps_status": ps_status,
         "message": None,
@@ -536,6 +548,8 @@ async def collect_runtime_diagnostics(settings: Settings) -> dict[str, Any]:
         discover_ollama_runtime(
             settings.ollama_base_url,
             settings.ollama_model,
+            configured_num_ctx=settings.ollama_num_ctx,
+            configured_keep_alive=settings.ollama_keep_alive,
         ),
     )
     return {

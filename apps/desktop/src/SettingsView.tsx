@@ -22,6 +22,8 @@ export type SettingsSnapshot = {
   default_provider: 'local' | 'cloud'
   ollama_base_url: string
   ollama_model: string
+  ollama_num_ctx: number
+  ollama_keep_alive: string
   openai_base_url: string
   openai_model: string
   cloud_configured: boolean
@@ -32,6 +34,8 @@ export type SettingsSnapshot = {
     default_provider: 'local' | 'cloud'
     ollama_base_url: string
     ollama_model: string
+    ollama_num_ctx: number
+    ollama_keep_alive: string
     openai_base_url: string
     openai_model: string
   }
@@ -89,6 +93,8 @@ type RuntimeDiagnostics = {
     available: boolean
     base_url: string
     configured_model: string
+    configured_num_ctx?: number | null
+    configured_keep_alive?: string | null
     status: string
     message: string | null
     version: string | null
@@ -161,6 +167,8 @@ export function SettingsView({
   const [defaultProvider, setDefaultProvider] = useState<'local' | 'cloud'>('local')
   const [ollamaUrl, setOllamaUrl] = useState('http://127.0.0.1:11434')
   const [ollamaModel, setOllamaModel] = useState('qwen2.5:3b')
+  const [ollamaNumCtx, setOllamaNumCtx] = useState<string>('4096')
+  const [ollamaKeepAlive, setOllamaKeepAlive] = useState<string>('5m')
   const [openaiBaseUrl, setOpenaiBaseUrl] = useState('https://api.openai.com/v1')
   const [openaiModel, setOpenaiModel] = useState('gpt-4.1-mini')
 
@@ -185,6 +193,8 @@ export function SettingsView({
     setDefaultProvider(data.default_provider)
     setOllamaUrl(data.ollama_base_url)
     setOllamaModel(data.ollama_model)
+    setOllamaNumCtx(String(data.ollama_num_ctx ?? 4096))
+    setOllamaKeepAlive(data.ollama_keep_alive || '5m')
     setOpenaiBaseUrl(data.openai_base_url || 'https://api.openai.com/v1')
     setOpenaiModel(data.openai_model)
   }, [])
@@ -244,6 +254,11 @@ export function SettingsView({
 
   async function handleSave() {
     if (!apiToken || saving) return
+    const parsedNumCtx = Number(ollamaNumCtx)
+    if (!Number.isInteger(parsedNumCtx) || parsedNumCtx < 512 || parsedNumCtx > 32768) {
+      setError('Context Window (Tokens) must be an integer between 512 and 32768.')
+      return
+    }
     setSaving(true)
     setError(null)
     setNotice(null)
@@ -255,6 +270,8 @@ export function SettingsView({
           default_provider: defaultProvider,
           ollama_base_url: ollamaUrl.trim(),
           ollama_model: ollamaModel.trim(),
+          ollama_num_ctx: parsedNumCtx,
+          ollama_keep_alive: ollamaKeepAlive.trim(),
           openai_base_url: openaiBaseUrl.trim(),
           openai_model: openaiModel.trim(),
         }),
@@ -441,6 +458,8 @@ export function SettingsView({
     && (defaultProvider !== snapshot.default_provider
       || ollamaUrl.trim() !== snapshot.ollama_base_url
       || ollamaModel.trim() !== snapshot.ollama_model
+      || ollamaNumCtx.trim() !== String(snapshot.ollama_num_ctx)
+      || ollamaKeepAlive.trim() !== snapshot.ollama_keep_alive
       || openaiBaseUrl.trim() !== snapshot.openai_base_url
       || openaiModel.trim() !== snapshot.openai_model)
 
@@ -594,6 +613,47 @@ export function SettingsView({
                 </select>
               </label>
             )}
+            <label className="settingsField">
+              <span>Context Window (Tokens)</span>
+              <input
+                type="number"
+                min={512}
+                max={32768}
+                step={512}
+                value={ollamaNumCtx}
+                disabled={!apiToken || saving}
+                onChange={e => setOllamaNumCtx(e.target.value)}
+              />
+              <small className="settingsMuted">
+                Larger context windows use more RAM/VRAM. Range: 512–32768 tokens.
+              </small>
+            </label>
+            <label className="settingsField">
+              <span>Keep Model Loaded After Response</span>
+              <select
+                value={ollamaKeepAlive}
+                disabled={!apiToken || saving}
+                onChange={e => setOllamaKeepAlive(e.target.value)}
+              >
+                <option value="0">Unload after response (0)</option>
+                <option value="1m">1 minute (1m)</option>
+                <option value="5m">5 minutes (5m)</option>
+                <option value="10m">10 minutes (10m)</option>
+                <option value="30m">30 minutes (30m)</option>
+                <option value="1h">1 hour (1h)</option>
+                <option value="-1">Keep loaded indefinitely (-1)</option>
+              </select>
+              {ollamaKeepAlive === '-1' && (
+                <small className="settingsAlert error" role="alert">
+                  Keeping a model loaded indefinitely can consume RAM and VRAM until it is unloaded or Ollama is stopped.
+                </small>
+              )}
+              {ollamaKeepAlive === '0' && (
+                <small className="settingsMuted">
+                  Unloading after each response frees memory immediately, but the next request may take longer while the model reloads.
+                </small>
+              )}
+            </label>
             <div className="settingsActions">
               <button type="button" className="settingsBtn primary" disabled={!apiToken || saving || !dirty} onClick={() => { void handleSave() }}>
                 <Save size={13}/> {saving ? 'Saving…' : 'Save'}
@@ -783,6 +843,10 @@ export function SettingsView({
                   <div className="settingsCardHead"><Cpu size={15}/> <b>Ollama Runtime</b></div>
                   <p>Status: <b>{diagnostics.ollama.available ? 'Connected' : 'Unavailable'}</b> · Version: <b>{diagnostics.ollama.version ?? '—'}</b></p>
                   <p>Configured Model: <code>{diagnostics.ollama.configured_model}</code></p>
+                  <p>
+                    Configured Context: <code>{diagnostics.ollama.configured_num_ctx ?? '—'}</code>
+                    {' · '}Keep-Alive: <code>{diagnostics.ollama.configured_keep_alive ?? '—'}</code>
+                  </p>
                   {!diagnostics.ollama.available && diagnostics.ollama.message && (
                     <p className="settingsMuted">{diagnostics.ollama.message}</p>
                   )}

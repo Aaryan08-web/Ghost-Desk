@@ -271,17 +271,33 @@ class OllamaProvider(ModelProvider):
     def __init__(self, settings: Settings):
         self.base_url = settings.ollama_base_url.rstrip("/")
         self.model = settings.ollama_model
+        self.num_ctx = settings.ollama_num_ctx
+        self.keep_alive = settings.ollama_keep_alive
         self.timeout = build_httpx_timeout(
             settings.connect_timeout_seconds,
             settings.request_timeout_seconds,
         )
+
+    def _build_chat_payload(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        stream: bool,
+    ) -> dict[str, object]:
+        return {
+            "model": self.model,
+            "messages": messages,
+            "stream": stream,
+            "options": {"num_ctx": self.num_ctx},
+            "keep_alive": self.keep_alive,
+        }
 
     async def generate(self, messages: list[dict[str, str]]) -> str:
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 response = await client.post(
                     f"{self.base_url}/api/chat",
-                    json={"model": self.model, "messages": messages, "stream": False},
+                    json=self._build_chat_payload(messages, stream=False),
                 )
                 response.raise_for_status()
                 payload = response.json()
@@ -319,7 +335,7 @@ class OllamaProvider(ModelProvider):
                 async with client.stream(
                     "POST",
                     f"{self.base_url}/api/chat",
-                    json={"model": self.model, "messages": messages, "stream": True},
+                    json=self._build_chat_payload(messages, stream=True),
                 ) as response:
                     response.raise_for_status()
                     async for line in response.aiter_lines():

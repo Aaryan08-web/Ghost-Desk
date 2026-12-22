@@ -78,7 +78,8 @@ Completed on `main` (M4.1, M4.2, and M4.3).
 
 - **M5.1 — Hardware Discovery & Runtime Resource Diagnostics (Complete):** added `backend/app/core/resource_monitor.py`, authenticated read-only `GET /api/runtime/diagnostics`, and the **Hardware & Runtime Resources** panel in **Settings → Connection & Diagnostics** (`Refresh Resources`, CPU/RAM/GPU/Ollama installed vs. running model visibility).
 - **M5.2 — Provider Runtime Reliability & Endpoint Configuration (Complete):** fixed M5.1 Ollama diagnostic non-200 handling (`status: "http_error"` / `"partial"` for `/api/ps` failures), added explicit categorized error handling for Ollama and OpenAI (`openai 2.54.0` exceptions), split `connect_timeout_seconds` (`10s`) vs. `request_timeout_seconds` (`90s`) via `httpx.Timeout`, added validated non-secret `openai_base_url` (default `https://api.openai.com/v1`) across config/settings/provider tests/UI, and verified strict explicit provider routing with no silent local-to-cloud fallback.
-- **Planned stages:** M5.3 (Ollama context & keep-alive controls) and M5.4 (resource-aware model loading/unloading).
+- **M5.3 — Ollama Context Window & Keep-Alive Controls (Complete):** added validated `ollama_num_ctx` (`512–32768`, default `4096`) and `ollama_keep_alive` (`0`, `-1`, or positive `ms`/`s`/`m`/`h` duration, default `5m`) across Pydantic config, SQLite `app_settings` (no new migration), `GET/PATCH /api/settings`, `POST /api/settings/reset`, shared `OllamaProvider._build_chat_payload()` for both `generate()` and `stream()`, diagnostics display, and **Settings → Local Model** UI controls (with indefinite-retention memory warning).
+- **Planned stage:** M5.4 (resource-aware model loading/unloading).
 
 ### M5 — Hybrid AI Runtime & Resource Manager
 - Improve local/cloud provider routing, compatible base URLs, timeouts, model discovery, and error handling.

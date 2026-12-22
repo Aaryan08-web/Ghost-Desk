@@ -29,7 +29,9 @@ from app.core.resource_monitor import collect_runtime_diagnostics
 from app.core.settings_store import (
     SETTING_DEFAULT_PROVIDER,
     SETTING_OLLAMA_BASE_URL,
+    SETTING_OLLAMA_KEEP_ALIVE,
     SETTING_OLLAMA_MODEL,
+    SETTING_OLLAMA_NUM_CTX,
     SETTING_OPENAI_BASE_URL,
     SETTING_OPENAI_MODEL,
     build_public_settings_snapshot,
@@ -39,6 +41,8 @@ from app.core.settings_store import (
     validate_api_key,
     validate_model_name,
     validate_ollama_base_url,
+    validate_ollama_keep_alive,
+    validate_ollama_num_ctx,
     validate_openai_base_url,
     validate_provider,
 )
@@ -237,6 +241,8 @@ class UpdateSettingsRequest(BaseModel):
     default_provider: str | None = None
     ollama_base_url: str | None = None
     ollama_model: str | None = None
+    ollama_num_ctx: int | None = None
+    ollama_keep_alive: str | None = None
     openai_base_url: str | None = None
     openai_model: str | None = None
 
@@ -254,6 +260,16 @@ class UpdateSettingsRequest(BaseModel):
     @classmethod
     def _val_ollama_model(cls, value: str | None) -> str | None:
         return None if value is None else validate_model_name(value, "Ollama model")
+
+    @field_validator("ollama_num_ctx")
+    @classmethod
+    def _val_ollama_num_ctx(cls, value: int | None) -> int | None:
+        return None if value is None else validate_ollama_num_ctx(value)
+
+    @field_validator("ollama_keep_alive")
+    @classmethod
+    def _val_ollama_keep_alive(cls, value: str | None) -> str | None:
+        return None if value is None else validate_ollama_keep_alive(value)
 
     @field_validator("openai_base_url")
     @classmethod
@@ -351,6 +367,10 @@ async def patch_app_settings(request: UpdateSettingsRequest):
         updates[SETTING_OLLAMA_BASE_URL] = request.ollama_base_url
     if request.ollama_model is not None:
         updates[SETTING_OLLAMA_MODEL] = request.ollama_model
+    if request.ollama_num_ctx is not None:
+        updates[SETTING_OLLAMA_NUM_CTX] = str(request.ollama_num_ctx)
+    if request.ollama_keep_alive is not None:
+        updates[SETTING_OLLAMA_KEEP_ALIVE] = request.ollama_keep_alive
     if request.openai_base_url is not None:
         updates[SETTING_OPENAI_BASE_URL] = request.openai_base_url
     if request.openai_model is not None:

@@ -228,11 +228,16 @@ OPENAI_BASE_URL=https://api.openai.com/v1
 OPENAI_MODEL=gpt-4.1-mini
 OLLAMA_BASE_URL=http://127.0.0.1:11434
 OLLAMA_MODEL=qwen2.5:3b
+OLLAMA_NUM_CTX=4096
+OLLAMA_KEEP_ALIVE=5m
 CONNECT_TIMEOUT_SECONDS=10
 REQUEST_TIMEOUT_SECONDS=90
 ```
 
-These values are configurable environment defaults. `OPENAI_BASE_URL` (along with the default provider, Ollama URL, and model names) can also be updated through **Settings** in the desktop application and persisted in SQLite (`app_settings`).
+These values are configurable environment defaults. `OPENAI_BASE_URL`, `OLLAMA_NUM_CTX`, and `OLLAMA_KEEP_ALIVE` (along with the default provider, Ollama URL, and model names) can also be updated through **Settings** in the desktop application and persisted in SQLite (`app_settings`).
+
+- **`OLLAMA_NUM_CTX` (512–32768, default `4096`):** sent as `options.num_ctx` on both non-streaming and streaming Ollama `/api/chat` requests. Larger context windows consume more RAM/VRAM; invalid values are rejected rather than silently clamped.
+- **`OLLAMA_KEEP_ALIVE` (default `5m`):** sent as `keep_alive` on Ollama `/api/chat` requests (`0` unloads immediately after the response, `-1` keeps loaded indefinitely, or positive durations using `ms`, `s`, `m`, `h`). Indefinite retention can consume RAM/VRAM until unloaded or Ollama stops. Configured values are shown separately from currently loaded models in **Settings → Connection & Diagnostics**.
 
 For local inference, pull a model suitable for your hardware (for example `qwen2.5:3b`). Check GPU and VRAM using `nvidia-smi` rather than assuming VRAM capacity. Never put secrets in frontend files or commit `.env`.
 
