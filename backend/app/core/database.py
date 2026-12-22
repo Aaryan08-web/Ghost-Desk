@@ -119,6 +119,54 @@ def _apply_app_settings_table(db: sqlite3.Connection) -> None:
     )
 
 
+def _apply_tool_approvals_table(db: sqlite3.Connection) -> None:
+    """Migration 3: add exact-action, expiring, single-use tool approvals table."""
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS tool_approvals (
+            approval_id TEXT PRIMARY KEY,
+            tool_name TEXT NOT NULL,
+            tool_version TEXT NOT NULL,
+            tool_description TEXT NOT NULL,
+            risk_level TEXT NOT NULL CHECK(
+                risk_level IN (
+                    'read_only',
+                    'reversible_write',
+                    'external_side_effect',
+                    'destructive'
+                )
+            ),
+            required_scopes_json TEXT NOT NULL,
+            principal_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            canonical_arguments_json TEXT NOT NULL,
+            action_digest TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(
+                status IN (
+                    'pending',
+                    'approved',
+                    'denied',
+                    'expired',
+                    'consumed',
+                    'revoked'
+                )
+            ),
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            decided_at TEXT,
+            consumed_at TEXT,
+            revoked_at TEXT
+        )"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_tool_approvals_status_expires_at
+        ON tool_approvals (status, expires_at)"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_tool_approvals_action_digest
+        ON tool_approvals (action_digest)"""
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         version=1,
@@ -129,6 +177,11 @@ MIGRATIONS: tuple[Migration, ...] = (
         version=2,
         name="add_app_settings_table",
         apply=_apply_app_settings_table,
+    ),
+    Migration(
+        version=3,
+        name="add_tool_approvals_table",
+        apply=_apply_tool_approvals_table,
     ),
 )
 

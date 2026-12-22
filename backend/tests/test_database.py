@@ -168,11 +168,12 @@ def test_migrate_from_pre_m3_schema_preserves_data_and_routes_read(
     assert get_journal_mode(raw) == "delete"
     raw.close()
 
+    latest = MIGRATIONS[-1].version
     version = initialize_database(db_path)
-    assert version == 2
+    assert version == latest
 
     with connect(db_path) as db:
-        assert get_schema_version(db) == 2
+        assert get_schema_version(db) == latest
         assert get_journal_mode(db) == "wal"
         conversations = db.execute(
             "SELECT id, title FROM conversations ORDER BY updated_at DESC"
@@ -218,7 +219,8 @@ def test_migrate_from_pre_m3_schema_preserves_data_and_routes_read(
 
 def test_initialize_database_is_idempotent(tmp_path: Path) -> None:
     db_path = tmp_path / "idem.db"
-    assert initialize_database(db_path) == 2
+    latest = MIGRATIONS[-1].version
+    assert initialize_database(db_path) == latest
     with connect(db_path) as db:
         db.execute("INSERT INTO conversations (id, title) VALUES ('c1', 'Keep me')")
         db.execute(
@@ -226,11 +228,11 @@ def test_initialize_database_is_idempotent(tmp_path: Path) -> None:
             "VALUES ('c1', 'user', 'Persisted')"
         )
 
-    assert initialize_database(db_path) == 2
-    assert initialize_database(db_path) == 2
+    assert initialize_database(db_path) == latest
+    assert initialize_database(db_path) == latest
 
     with connect(db_path) as db:
-        assert get_schema_version(db) == 2
+        assert get_schema_version(db) == latest
         assert db.execute("SELECT title FROM conversations WHERE id='c1'").fetchone()[0] == "Keep me"
         assert db.execute("SELECT content FROM messages WHERE conversation_id='c1'").fetchone()[0] == "Persisted"
 
@@ -243,14 +245,15 @@ def test_failed_migration_rolls_back_atomically(tmp_path: Path) -> None:
         db.execute("CREATE TABLE should_not_persist (id INTEGER PRIMARY KEY)")
         raise RuntimeError("simulated migration failure")
 
+    latest = MIGRATIONS[-1].version
     extended = MIGRATIONS + (
-        Migration(version=3, name="broken_migration", apply=broken_migration),
+        Migration(version=latest + 1, name="broken_migration", apply=broken_migration),
     )
     with pytest.raises(MigrationError, match="broken_migration"):
         run_migrations(db_path, migrations=extended)
 
     with connect(db_path) as db:
-        assert get_schema_version(db) == 2
+        assert get_schema_version(db) == latest
         exists = db.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='should_not_persist'"
         ).fetchone()

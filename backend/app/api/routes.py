@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 import httpx
 from openai import AsyncOpenAI
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.config import get_settings
 from app.core.credentials import (
@@ -52,6 +52,18 @@ from app.core.settings_store import (
     validate_ollama_num_ctx,
     validate_openai_base_url,
     validate_provider,
+)
+from app.tools import (
+    ApprovalNotFoundError,
+    ApprovalPolicyRejectedError,
+    ApprovalService,
+    ApprovalStatus,
+    ApprovalTransitionError,
+    DEFAULT_APPROVAL_TTL_SECONDS,
+    MAX_APPROVAL_TTL_SECONDS,
+    PolicyContext,
+    PolicyRules,
+    build_default_registry,
 )
 
 router = APIRouter()
@@ -824,3 +836,110 @@ async def delete_conversation(conversation_id: str):
         conversation_id=conversation_id,
         deleted_messages=msg_cursor.rowcount,
     )
+
+
+class CreateApprovalRequest(BaseModel):
+    """Strict request body for creating a pending tool approval.
+
+    Rejects any extra fields so clients cannot submit permission grants,
+    risk levels, required scopes, principal/session identity, or digests.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    tool_name: str = Field(min_length=2, max_length=64)
+    arguments: dict
+    ttl_seconds: int = Field(
+        default=DEFAULT_APPROVAL_TTL_SECONDS,
+        ge=1,
+        le=MAX_APPROVAL_TTL_SECONDS,
+    )
+
+
+def get_approval_service() -> ApprovalService:
+    """Return the default fail-closed ApprovalService backed by an empty registry."""
+    return ApprovalService(build_default_registry())
+
+
+def _build_trusted_request_context() -> PolicyContext:
+    """Construct a trusted server-side PolicyContext (never from client input)."""
+    current = get_settings()
+    session_id = current.ghost_instance_id or "local-session"
+    return PolicyContext(
+        principal_id="local_user",
+        session_id=session_id,
+        granted_scopes=frozenset(),
+        rules=PolicyRules.default_ghost_policy(),
+    )
+
+
+@router.get("/approvals")
+async def list_approvals(status: ApprovalStatus | None = None, limit: int = 100):
+    service = get_approval_service()
+    records = service.list_approvals(status_filter=status, limit=limit)
+    return [record.to_public_dict() for record in records]
+
+
+@router.get("/approvals/{approval_id}")
+async def get_approval(approval_id: str):
+    service = get_approval_service()
+    try:
+        record = service.get_approval(approval_id)
+    except ApprovalNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Approval record not found.") from exc
+    return record.to_public_dict()
+
+
+@router.post("/approvals/requests", status_code=status.HTTP_201_CREATED)
+async def create_approval_request(request: CreateApprovalRequest):
+    service = get_approval_service()
+    context = _build_trusted_request_context()
+    try:
+        record = service.create_approval_request(
+            request.tool_name,
+            request.arguments,
+            context,
+            ttl_seconds=request.ttl_seconds,
+        )
+    except ApprovalPolicyRejectedError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "status": exc.decision.status.value,
+                "reason_code": exc.decision.reason_code.value,
+                "message": exc.decision.message,
+            },
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return record.to_public_dict()
+
+
+@router.post("/approvals/{approval_id}/approve")
+async def approve_tool_request(approval_id: str):
+    service = get_approval_service()
+    try:
+        record = service.approve(approval_id)
+    except ApprovalNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Approval record not found.") from exc
+    except ApprovalTransitionError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"reason_code": exc.reason_code, "message": str(exc)},
+        ) from exc
+    return record.to_public_dict()
+
+
+@router.post("/approvals/{approval_id}/deny")
+async def deny_tool_request(approval_id: str):
+    service = get_approval_service()
+    try:
+        record = service.deny(approval_id)
+    except ApprovalNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Approval record not found.") from exc
+    except ApprovalTransitionError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"reason_code": exc.reason_code, "message": str(exc)},
+        ) from exc
+    return record.to_public_dict()
