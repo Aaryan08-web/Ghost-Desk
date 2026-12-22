@@ -271,6 +271,10 @@ class ApprovalService:
             gateway = PolicyGateway(registry)
         elif not isinstance(gateway, PolicyGateway):
             raise TypeError("ApprovalService requires a PolicyGateway instance.")
+        elif gateway.registry is not registry:
+            raise ValueError(
+                "ApprovalService and PolicyGateway must share the exact same ToolRegistry instance."
+            )
         self._registry = registry
         self._gateway = gateway
         self._db_path = db_path

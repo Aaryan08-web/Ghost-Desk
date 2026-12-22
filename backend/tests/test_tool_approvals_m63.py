@@ -411,3 +411,51 @@ def test_approval_api_auth_boundaries_and_no_privilege_override(tmp_path: Path) 
             assert client.patch(f"/api/approvals/{approval_id}", headers=_bearer(), json={"status": "pending"}).status_code == 405
             assert client.post(f"/api/approvals/{approval_id}/consume", headers=_bearer()).status_code == 404
             assert client.post(f"/api/approvals/{approval_id}/execute", headers=_bearer()).status_code == 404
+
+
+def test_approval_service_requires_same_registry_instance_as_gateway(tmp_path: Path) -> None:
+    db_path = tmp_path / "m631-identity.db"
+    initialize_database(db_path)
+
+    registry_a = ToolRegistry.from_definitions(
+        [
+            ToolDefinition(
+                name="fs.write",
+                version="1.0.0",
+                description="Description A (service registry).",
+                risk_level=ToolRiskLevel.REVERSIBLE_WRITE,
+                required_scopes=frozenset({PermissionScope.FILESYSTEM_WRITE}),
+                input_model=_WriteArgs,
+            )
+        ]
+    )
+    registry_b = ToolRegistry.from_definitions(
+        [
+            ToolDefinition(
+                name="fs.write",
+                version="2.0.0",
+                description="Description B (gateway registry).",
+                risk_level=ToolRiskLevel.DESTRUCTIVE,
+                required_scopes=frozenset({PermissionScope.PROJECT_MODIFY}),
+                input_model=_WriteArgs,
+            )
+        ]
+    )
+
+    # Matching registry and gateway succeed.
+    matching_gw = PolicyGateway(registry_a)
+    svc_ok = ApprovalService(registry_a, gateway=matching_gw, db_path=db_path)
+    assert svc_ok is not None
+
+    # Default gateway construction still succeeds.
+    svc_default = ApprovalService(registry_a, db_path=db_path)
+    assert svc_default is not None
+
+    # Mismatched frozen registries with the same tool name must raise ValueError.
+    mismatched_gw = PolicyGateway(registry_b)
+    with pytest.raises(ValueError, match="same ToolRegistry"):
+        ApprovalService(registry_a, gateway=mismatched_gw, db_path=db_path)
+
+    # No approval records should have been created.
+    with connect(db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM tool_approvals").fetchone()[0] == 0

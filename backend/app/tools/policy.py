@@ -249,6 +249,11 @@ class PolicyGateway:
             raise ValueError("PolicyGateway requires a frozen ToolRegistry.")
         self._registry = registry
 
+    @property
+    def registry(self) -> ToolRegistry:
+        """Read-only reference to the trusted frozen registry backing this gateway."""
+        return self._registry
+
     def evaluate(
         self,
         tool_name: object,
