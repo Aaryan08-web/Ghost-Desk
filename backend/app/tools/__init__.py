@@ -21,6 +21,15 @@ from app.tools.contracts import (
     UnknownToolError,
     ValidatedToolCall,
 )
+from app.tools.policy import (
+    PolicyContext,
+    PolicyDecision,
+    PolicyDecisionStatus,
+    PolicyGateway,
+    PolicyReasonCode,
+    PolicyRules,
+    RiskPolicyOutcome,
+)
 from app.tools.registry import ToolRegistry, build_default_registry
 
 __all__ = [
@@ -29,6 +38,13 @@ __all__ = [
     "DuplicateToolError",
     "InvalidToolDefinitionError",
     "PermissionScope",
+    "PolicyContext",
+    "PolicyDecision",
+    "PolicyDecisionStatus",
+    "PolicyGateway",
+    "PolicyReasonCode",
+    "PolicyRules",
+    "RiskPolicyOutcome",
     "ToolArgumentModel",
     "ToolArgumentValidationError",
     "ToolDefinition",
