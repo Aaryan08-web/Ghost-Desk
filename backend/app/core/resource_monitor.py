@@ -379,6 +379,33 @@ def _extract_running_models(payload: object) -> list[dict[str, Any]]:
     return running
 
 
+def _parse_models_endpoint(
+    resp: Any,
+    extractor: Any,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Validate an Ollama ``/api/tags`` or ``/api/ps`` response strictly.
+
+    Never turns a missing, failed, timed-out, or malformed response into an
+    empty model list. Returns ``(status, models)`` where ``status`` is one of
+    ``'ok'``, ``'http_error'``, ``'timeout'``, ``'unavailable'``, or
+    ``'parse_error'``.
+    """
+    if isinstance(resp, httpx.TimeoutException):
+        return "timeout", []
+    if isinstance(resp, BaseException):
+        return "unavailable", []
+    code = getattr(resp, "status_code", None)
+    if code != 200:
+        return "http_error", []
+    try:
+        payload = resp.json()
+    except ValueError:
+        return "parse_error", []
+    if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
+        return "parse_error", []
+    return "ok", extractor(payload)
+
+
 async def discover_ollama_runtime(
     base_url: str,
     configured_model: str,
@@ -407,6 +434,8 @@ async def discover_ollama_runtime(
             "configured_model": configured_model,
             **config_fields,
             "status": "timeout",
+            "tags_status": "timeout",
+            "ps_status": "timeout",
             "message": "Timed out connecting to Ollama.",
             "version": None,
             "installed_models": [],
@@ -419,6 +448,8 @@ async def discover_ollama_runtime(
             "configured_model": configured_model,
             **config_fields,
             "status": "unreachable",
+            "tags_status": "unavailable",
+            "ps_status": "unavailable",
             "message": "Could not reach Ollama at the configured URL.",
             "version": None,
             "installed_models": [],
@@ -431,16 +462,15 @@ async def discover_ollama_runtime(
     tags_code = (
         None if isinstance(tags_resp, BaseException) else getattr(tags_resp, "status_code", None)
     )
-    ps_code = (
-        None if isinstance(ps_resp, BaseException) else getattr(ps_resp, "status_code", None)
-    )
 
     version_ok = version_code == 200
-    tags_ok = tags_code == 200
-    ps_ok = ps_code == 200
+    tags_http_ok = tags_code == 200
+
+    tags_status, installed_models = _parse_models_endpoint(tags_resp, _extract_installed_models)
+    ps_status, running_models = _parse_models_endpoint(ps_resp, _extract_running_models)
 
     # Only HTTP 200 from /api/tags or /api/version proves Ollama is reachable and healthy.
-    if not version_ok and not tags_ok:
+    if not version_ok and not tags_http_ok:
         if isinstance(tags_resp, httpx.TimeoutException) and isinstance(
             version_resp, httpx.TimeoutException
         ):
@@ -450,6 +480,8 @@ async def discover_ollama_runtime(
                 "configured_model": configured_model,
                 **config_fields,
                 "status": "timeout",
+                "tags_status": tags_status,
+                "ps_status": ps_status,
                 "message": "Timed out connecting to Ollama.",
                 "version": None,
                 "installed_models": [],
@@ -463,6 +495,8 @@ async def discover_ollama_runtime(
                 "configured_model": configured_model,
                 **config_fields,
                 "status": "http_error",
+                "tags_status": tags_status,
+                "ps_status": ps_status,
                 "message": f"Ollama endpoint returned HTTP {http_code}.",
                 "version": None,
                 "installed_models": [],
@@ -474,6 +508,8 @@ async def discover_ollama_runtime(
             "configured_model": configured_model,
             **config_fields,
             "status": "unreachable",
+            "tags_status": tags_status,
+            "ps_status": ps_status,
             "message": "Could not reach Ollama at the configured URL.",
             "version": None,
             "installed_models": [],
@@ -489,35 +525,14 @@ async def discover_ollama_runtime(
         except ValueError:
             version = None
 
-    installed_models: list[dict[str, Any]] = []
-    if tags_ok:
-        try:
-            installed_models = _extract_installed_models(tags_resp.json())
-        except ValueError:
-            installed_models = []
-
-    running_models: list[dict[str, Any]] = []
-    ps_status = "ok"
-    if ps_ok:
-        try:
-            running_models = _extract_running_models(ps_resp.json())
-        except ValueError:
-            running_models = []
-            ps_status = "parse_error"
-    elif ps_code is not None:
-        ps_status = "http_error"
-    elif isinstance(ps_resp, httpx.TimeoutException):
-        ps_status = "timeout"
-    else:
-        ps_status = "unavailable"
-
-    status_label = "connected" if tags_ok and ps_ok else "partial"
+    status_label = "connected" if tags_status == "ok" and ps_status == "ok" else "partial"
     return {
         "available": True,
         "base_url": clean_url,
         "configured_model": configured_model,
         **config_fields,
         "status": status_label,
+        "tags_status": tags_status,
         "ps_status": ps_status,
         "message": None,
         "version": version,

@@ -249,6 +249,91 @@ def test_ollama_runtime_discovery_connected_and_failures() -> None:
     assert partial["running_models"] == []
 
 
+def test_ollama_tags_and_ps_parse_errors_and_valid_empty_lists() -> None:
+    class _Resp:
+        def __init__(self, status_code: int, payload, *, raise_json: bool = False) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self._raise_json = raise_json
+
+        def json(self):
+            if self._raise_json:
+                raise ValueError("invalid json")
+            return self._payload
+
+    def _client(version_r, tags_r, ps_r):
+        class _C:
+            async def get(self, url: str):
+                if url.endswith("/api/version"):
+                    if isinstance(version_r, BaseException):
+                        raise version_r
+                    return version_r
+                if url.endswith("/api/tags"):
+                    if isinstance(tags_r, BaseException):
+                        raise tags_r
+                    return tags_r
+                if isinstance(ps_r, BaseException):
+                    raise ps_r
+                return ps_r
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        return _C()
+
+    # Valid empty lists -> tags_status == ok, ps_status == ok
+    with patch(
+        "app.core.resource_monitor.httpx.AsyncClient",
+        return_value=_client(_Resp(200, {"version": "0.40.25"}), _Resp(200, {"models": []}), _Resp(200, {"models": []})),
+    ):
+        ok_empty = asyncio.run(discover_ollama_runtime("http://127.0.0.1:11434", "qwen2.5:3b"))
+    assert ok_empty["status"] == "connected"
+    assert ok_empty["tags_status"] == "ok"
+    assert ok_empty["ps_status"] == "ok"
+
+    # /api/tags malformed JSON & unexpected structure -> parse_error (not ok!)
+    for bad_tags in (_Resp(200, None, raise_json=True), _Resp(200, {"wrong": []}), _Resp(200, {"models": "nope"})):
+        with patch(
+            "app.core.resource_monitor.httpx.AsyncClient",
+            return_value=_client(_Resp(200, {"version": "0.40.25"}), bad_tags, _Resp(200, {"models": []})),
+        ):
+            r = asyncio.run(discover_ollama_runtime("http://127.0.0.1:11434", "qwen2.5:3b"))
+        assert r["tags_status"] == "parse_error"
+        assert r["status"] == "partial"
+
+    # /api/tags timeout & HTTP error
+    with patch(
+        "app.core.resource_monitor.httpx.AsyncClient",
+        return_value=_client(_Resp(200, {"version": "0.40.25"}), httpx.TimeoutException("t"), _Resp(200, {"models": []})),
+    ):
+        assert asyncio.run(discover_ollama_runtime("http://127.0.0.1:11434", "qwen2.5:3b"))["tags_status"] == "timeout"
+
+    with patch(
+        "app.core.resource_monitor.httpx.AsyncClient",
+        return_value=_client(_Resp(200, {"version": "0.40.25"}), _Resp(500, {}), _Resp(200, {"models": []})),
+    ):
+        assert asyncio.run(discover_ollama_runtime("http://127.0.0.1:11434", "qwen2.5:3b"))["tags_status"] == "http_error"
+
+    # /api/ps malformed JSON, unexpected structure, timeout
+    for bad_ps in (_Resp(200, None, raise_json=True), _Resp(200, {"wrong": []}), _Resp(200, {"models": 123})):
+        with patch(
+            "app.core.resource_monitor.httpx.AsyncClient",
+            return_value=_client(_Resp(200, {"version": "0.40.25"}), _Resp(200, {"models": []}), bad_ps),
+        ):
+            r = asyncio.run(discover_ollama_runtime("http://127.0.0.1:11434", "qwen2.5:3b"))
+        assert r["ps_status"] == "parse_error"
+        assert r["status"] == "partial"
+
+    with patch(
+        "app.core.resource_monitor.httpx.AsyncClient",
+        return_value=_client(_Resp(200, {"version": "0.40.25"}), _Resp(200, {"models": []}), httpx.TimeoutException("t")),
+    ):
+        assert asyncio.run(discover_ollama_runtime("http://127.0.0.1:11434", "qwen2.5:3b"))["ps_status"] == "timeout"
+
+
 def test_runtime_diagnostics_endpoint_auth_schema_and_read_only(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

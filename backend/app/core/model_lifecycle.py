@@ -131,12 +131,31 @@ async def assess_configured_model(
         available_vram = primary_gpu.get("vram_free_bytes")
 
     ollama_available = bool(ollama.get("available"))
-    installed = _model_is_installed(ollama, configured_model) if ollama_available else False
-    loaded = _model_is_loaded(ollama, configured_model) if ollama_available else False
+    tags_status = ollama.get("tags_status")
+    ps_status = ollama.get("ps_status")
+
+    installed: bool | None = (
+        _model_is_installed(ollama, configured_model)
+        if (ollama_available and tags_status == "ok")
+        else None
+    )
+    loaded: bool | None = (
+        _model_is_loaded(ollama, configured_model)
+        if (ollama_available and ps_status == "ok")
+        else None
+    )
 
     warnings: list[str] = [
         "Resource assessments are advisory estimates; model disk size does not reliably predict inference RAM/VRAM usage."
     ]
+    if ollama_available and tags_status != "ok":
+        warnings.append(
+            f"Installed model list could not be verified (/api/tags status: {tags_status or 'unknown'})."
+        )
+    if ollama_available and ps_status != "ok":
+        warnings.append(
+            f"Currently loaded models could not be verified (/api/ps status: {ps_status or 'unknown'})."
+        )
     if not gpu.get("available"):
         warnings.append("NVIDIA GPU telemetry is unavailable; VRAM headroom cannot be assessed.")
     if configured_num_ctx >= LARGE_CONTEXT_WARNING_TOKENS:
@@ -165,6 +184,11 @@ async def assess_configured_model(
     if not ollama_available:
         status = "ollama_unavailable"
         recommendation = "Ollama is unavailable. Start Ollama before loading or unloading models."
+    elif installed is None or loaded is None:
+        status = "unknown"
+        recommendation = (
+            "Ollama runtime state could not be fully verified. Refresh the assessment before loading or unloading."
+        )
     elif not installed:
         status = "model_not_installed"
         recommendation = (
@@ -197,12 +221,12 @@ async def assess_configured_model(
 
     can_load = (
         ollama_available
-        and installed
-        and not loaded
+        and installed is True
+        and loaded is False
         and configured_keep_alive != "0"
         and not is_busy
     )
-    can_unload = ollama_available and loaded and not is_busy
+    can_unload = ollama_available and loaded is True and not is_busy
 
     return {
         "timestamp": diagnostics["timestamp"],
@@ -212,6 +236,8 @@ async def assess_configured_model(
         "configured_keep_alive": configured_keep_alive,
         "ollama_available": ollama_available,
         "ollama_status": ollama.get("status"),
+        "tags_status": tags_status,
+        "ps_status": ps_status,
         "installed": installed,
         "loaded": loaded,
         "total_ram_bytes": total_ram,
@@ -250,6 +276,18 @@ async def load_configured_model(
                     "configured_model": model_name,
                     "loaded": False,
                     "message": "Ollama is unavailable. Start Ollama before loading models.",
+                }
+            if assessment["installed"] is None or assessment["loaded"] is None:
+                return 502, {
+                    "ok": False,
+                    "status": "runtime_state_unknown",
+                    "configured_model": model_name,
+                    "loaded": assessment["loaded"],
+                    "message": (
+                        "Cannot load model because Ollama runtime state could not be verified "
+                        f"(/api/tags: {assessment.get('tags_status') or 'unknown'}, "
+                        f"/api/ps: {assessment.get('ps_status') or 'unknown'})."
+                    ),
                 }
             if not assessment["installed"]:
                 return 404, {
@@ -342,13 +380,17 @@ async def load_configured_model(
                 configured_num_ctx=settings.ollama_num_ctx,
                 configured_keep_alive=settings.ollama_keep_alive,
             )
-            verified_loaded = verify.get("available") and _model_is_loaded(verify, model_name)
+            verified_loaded = (
+                verify.get("available")
+                and verify.get("ps_status") == "ok"
+                and _model_is_loaded(verify, model_name)
+            )
             if not verified_loaded:
                 return 502, {
                     "ok": False,
                     "status": "verification_failed",
                     "configured_model": model_name,
-                    "loaded": False,
+                    "loaded": None if verify.get("ps_status") != "ok" else False,
                     "message": (
                         f"Load request completed, but /api/ps did not confirm '{model_name}' is loaded."
                     ),
@@ -393,8 +435,19 @@ async def unload_configured_model(
                     "ok": False,
                     "status": "ollama_unavailable",
                     "configured_model": model_name,
-                    "loaded": False,
+                    "loaded": None,
                     "message": "Ollama is unavailable.",
+                }
+            if verify_before.get("ps_status") != "ok":
+                return 502, {
+                    "ok": False,
+                    "status": "runtime_state_unknown",
+                    "configured_model": model_name,
+                    "loaded": None,
+                    "message": (
+                        "Cannot determine whether the model is loaded because /api/ps failed "
+                        f"(status: {verify_before.get('ps_status') or 'unknown'})."
+                    ),
                 }
             if not _model_is_loaded(verify_before, model_name):
                 return 200, {
@@ -455,12 +508,12 @@ async def unload_configured_model(
                 configured_num_ctx=settings.ollama_num_ctx,
                 configured_keep_alive=settings.ollama_keep_alive,
             )
-            if not verify_after.get("available"):
+            if not verify_after.get("available") or verify_after.get("ps_status") != "ok":
                 return 502, {
                     "ok": False,
                     "status": "verification_failed",
                     "configured_model": model_name,
-                    "loaded": True,
+                    "loaded": None,
                     "message": "Unload request completed, but /api/ps could not verify the result.",
                 }
             if _model_is_loaded(verify_after, model_name):

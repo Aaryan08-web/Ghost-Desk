@@ -29,6 +29,8 @@ def _bearer() -> dict[str, str]:
 def _make_diagnostics(
     *,
     ollama_available: bool = True,
+    tags_status: str = "ok",
+    ps_status: str = "ok",
     installed: list[str] | None = None,
     running: list[str] | None = None,
     available_ram: int | None = 8 * 1024**3,
@@ -79,6 +81,8 @@ def _make_diagnostics(
             "configured_num_ctx": 4096,
             "configured_keep_alive": "5m",
             "status": "connected" if ollama_available else "unreachable",
+            "tags_status": tags_status if ollama_available else "unavailable",
+            "ps_status": ps_status if ollama_available else "unavailable",
             "message": None if ollama_available else "Could not reach Ollama.",
             "version": "0.40.25" if ollama_available else None,
             "installed_models": [{"name": m, "size_bytes": 1_900_000_000} for m in (installed or [])],
@@ -163,7 +167,7 @@ def test_load_model_preflight_execution_and_ps_verification() -> None:
     with (
         patch("app.core.model_lifecycle.collect_runtime_diagnostics", new=AsyncMock(return_value=_make_diagnostics(installed=["qwen2.5:3b"], running=[]))),
         patch("app.core.model_lifecycle.httpx.AsyncClient", return_value=_FakeClient()),
-        patch("app.core.model_lifecycle.discover_ollama_runtime", new=AsyncMock(return_value={"available": True, "running_models": [{"name": "qwen2.5:3b"}]})),
+        patch("app.core.model_lifecycle.discover_ollama_runtime", new=AsyncMock(return_value={"available": True, "ps_status": "ok", "running_models": [{"name": "qwen2.5:3b"}]})),
     ):
         code, body = asyncio.run(load_configured_model(s, coordinator=coord))
     assert code == 200 and body["ok"] is True and body["status"] == "loaded"
@@ -182,7 +186,7 @@ def test_load_model_preflight_execution_and_ps_verification() -> None:
     with (
         patch("app.core.model_lifecycle.collect_runtime_diagnostics", new=AsyncMock(return_value=_make_diagnostics(installed=["qwen2.5:3b"], running=[]))),
         patch("app.core.model_lifecycle.httpx.AsyncClient", return_value=_FakeClient()),
-        patch("app.core.model_lifecycle.discover_ollama_runtime", new=AsyncMock(return_value={"available": True, "running_models": []})),
+        patch("app.core.model_lifecycle.discover_ollama_runtime", new=AsyncMock(return_value={"available": True, "ps_status": "ok", "running_models": []})),
     ):
         code, body = asyncio.run(load_configured_model(s, coordinator=coord))
     assert code == 502 and body["ok"] is False and body["status"] == "verification_failed"
@@ -252,8 +256,8 @@ def test_unload_model_execution_and_ps_verification() -> None:
             "app.core.model_lifecycle.discover_ollama_runtime",
             new=AsyncMock(
                 side_effect=[
-                    {"available": True, "running_models": [{"name": "qwen2.5:3b"}]},
-                    {"available": True, "running_models": []},
+                    {"available": True, "ps_status": "ok", "running_models": [{"name": "qwen2.5:3b"}]},
+                    {"available": True, "ps_status": "ok", "running_models": []},
                 ]
             ),
         ),
@@ -267,7 +271,7 @@ def test_unload_model_execution_and_ps_verification() -> None:
     posted.clear()
     with patch(
         "app.core.model_lifecycle.discover_ollama_runtime",
-        new=AsyncMock(return_value={"available": True, "running_models": []}),
+        new=AsyncMock(return_value={"available": True, "ps_status": "ok", "running_models": []}),
     ):
         code, body = asyncio.run(unload_configured_model(s, coordinator=coord))
     assert code == 200 and body["status"] == "already_unloaded" and posted == []
@@ -278,8 +282,8 @@ def test_unload_model_execution_and_ps_verification() -> None:
             "app.core.model_lifecycle.discover_ollama_runtime",
             new=AsyncMock(
                 side_effect=[
-                    {"available": True, "running_models": [{"name": "qwen2.5:3b"}]},
-                    {"available": True, "running_models": [{"name": "qwen2.5:3b"}]},
+                    {"available": True, "ps_status": "ok", "running_models": [{"name": "qwen2.5:3b"}]},
+                    {"available": True, "ps_status": "ok", "running_models": [{"name": "qwen2.5:3b"}]},
                 ]
             ),
         ),
@@ -345,7 +349,7 @@ def test_lifecycle_routes_auth_busy_and_no_db_pollution(
             ),
             patch(
                 "app.core.model_lifecycle.discover_ollama_runtime",
-                new=AsyncMock(return_value={"available": True, "running_models": []}),
+                new=AsyncMock(return_value={"available": True, "ps_status": "ok", "running_models": []}),
             ),
         ):
             with TestClient(app, base_url="http://127.0.0.1:8000") as client:
@@ -368,3 +372,90 @@ def test_lifecycle_routes_auth_busy_and_no_db_pollution(
     finally:
         lifecycle_coordinator.reset()
         get_settings.cache_clear()
+
+
+def test_fail_safe_on_unknown_tags_or_ps_state() -> None:
+    s = Settings(ollama_model="qwen2.5:3b", ollama_num_ctx=4096, ollama_keep_alive="5m")
+    coord = ModelLifecycleCoordinator()
+
+    # Assessment: /api/tags unknown -> installed is None, NOT Missing, can_load False
+    with patch(
+        "app.core.model_lifecycle.collect_runtime_diagnostics",
+        new=AsyncMock(return_value=_make_diagnostics(tags_status="http_error", installed=[], running=[])),
+    ):
+        a_tags = asyncio.run(assess_configured_model(s, coordinator=coord))
+    assert a_tags["status"] == "unknown"
+    assert a_tags["installed"] is None
+    assert a_tags["loaded"] is False
+    assert a_tags["can_load"] is False
+    assert a_tags["can_unload"] is False
+
+    # Assessment: /api/ps unknown -> loaded is None, NOT Not loaded, both actions False
+    with patch(
+        "app.core.model_lifecycle.collect_runtime_diagnostics",
+        new=AsyncMock(return_value=_make_diagnostics(ps_status="parse_error", installed=["qwen2.5:3b"], running=[])),
+    ):
+        a_ps = asyncio.run(assess_configured_model(s, coordinator=coord))
+    assert a_ps["status"] == "unknown"
+    assert a_ps["installed"] is True
+    assert a_ps["loaded"] is None
+    assert a_ps["can_load"] is False
+    assert a_ps["can_unload"] is False
+
+    # Load preflight refuses to send POST when /api/tags or /api/ps is unknown
+    with patch("app.core.model_lifecycle.httpx.AsyncClient") as mock_client:
+        for kw in ({"tags_status": "timeout"}, {"ps_status": "http_error"}):
+            with patch(
+                "app.core.model_lifecycle.collect_runtime_diagnostics",
+                new=AsyncMock(return_value=_make_diagnostics(installed=["qwen2.5:3b"], running=[], **kw)),
+            ):
+                code, body = asyncio.run(load_configured_model(s, coordinator=coord))
+            assert code == 502 and body["status"] == "runtime_state_unknown"
+        mock_client.assert_not_called()
+
+    # Unload preflight NEVER returns already_unloaded when /api/ps fails
+    for bad_status in ("http_error", "timeout", "parse_error", "unavailable"):
+        with (
+            patch(
+                "app.core.model_lifecycle.discover_ollama_runtime",
+                new=AsyncMock(return_value={"available": True, "ps_status": bad_status, "running_models": []}),
+            ),
+            patch("app.core.model_lifecycle.httpx.AsyncClient") as mock_client,
+        ):
+            code, body = asyncio.run(unload_configured_model(s, coordinator=coord))
+        assert code == 502
+        assert body["status"] == "runtime_state_unknown"
+        assert body["loaded"] is None
+        mock_client.assert_not_called()
+
+    # Post-unload verification failure when /api/ps returns non-ok
+    class _OkPostResp:
+        status_code = 200
+
+        def json(self):
+            return {"done": True}
+
+    class _OkPostClient:
+        async def post(self, url: str, json: dict):
+            return _OkPostResp()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    with (
+        patch(
+            "app.core.model_lifecycle.discover_ollama_runtime",
+            new=AsyncMock(
+                side_effect=[
+                    {"available": True, "ps_status": "ok", "running_models": [{"name": "qwen2.5:3b"}]},
+                    {"available": True, "ps_status": "parse_error", "running_models": []},
+                ]
+            ),
+        ),
+        patch("app.core.model_lifecycle.httpx.AsyncClient", return_value=_OkPostClient()),
+    ):
+        code, body = asyncio.run(unload_configured_model(s, coordinator=coord))
+    assert code == 502 and body["ok"] is False and body["status"] == "verification_failed"

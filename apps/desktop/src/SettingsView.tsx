@@ -127,8 +127,10 @@ type ModelAssessment = {
   configured_keep_alive: string
   ollama_available: boolean
   ollama_status: string | null
-  installed: boolean
-  loaded: boolean
+  tags_status?: string | null
+  ps_status?: string | null
+  installed: boolean | null
+  loaded: boolean | null
   total_ram_bytes: number | null
   available_ram_bytes: number | null
   ram_percent: number | null
@@ -148,7 +150,7 @@ type LifecycleResult = {
   ok: boolean
   status: string
   configured_model: string
-  loaded: boolean
+  loaded: boolean | null
   message: string
 }
 
@@ -1035,8 +1037,8 @@ export function SettingsView({
               <div className="settingsCard">
                 <div className="settingsInfoGrid">
                   <div><small>Configured Model</small><b>{assessment.configured_model}</b></div>
-                  <div><small>Installed</small><b>{assessment.installed ? 'Yes' : 'Missing'}</b></div>
-                  <div><small>Currently Loaded</small><b>{assessment.loaded ? 'Loaded' : 'Not loaded'}</b></div>
+                  <div><small>Installed</small><b>{assessment.installed === true ? 'Yes' : assessment.installed === false ? 'Missing' : 'Unknown'}</b></div>
+                  <div><small>Currently Loaded</small><b>{assessment.loaded === true ? 'Loaded' : assessment.loaded === false ? 'Not loaded' : 'Unknown'}</b></div>
                   <div><small>Context / Keep-Alive</small><b>{assessment.configured_num_ctx} / {assessment.configured_keep_alive}</b></div>
                   <div><small>Available RAM</small><b>{formatGiB(assessment.available_ram_bytes)}{assessment.ram_percent !== null ? ` (${assessment.ram_percent}% used)` : ''}</b></div>
                   <div><small>GPU VRAM</small><b>{assessment.gpu_available ? `${formatGiB(assessment.available_vram_bytes)} free / ${formatGiB(assessment.total_vram_bytes)}` : 'Unavailable'}</b></div>
