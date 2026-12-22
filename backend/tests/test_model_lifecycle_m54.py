@@ -459,3 +459,111 @@ def test_fail_safe_on_unknown_tags_or_ps_state() -> None:
     ):
         code, body = asyncio.run(unload_configured_model(s, coordinator=coord))
     assert code == 502 and body["ok"] is False and body["status"] == "verification_failed"
+
+
+def test_lifecycle_end_to_end_rejects_malformed_ollama_entries() -> None:
+    s = Settings(ollama_model="qwen2.5:3b", ollama_num_ctx=4096, ollama_keep_alive="5m")
+    coord = ModelLifecycleCoordinator()
+
+    class _Resp:
+        def __init__(self, status_code: int, payload) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def _make_client(tags_payload, ps_payload, post_calls: list[dict]):
+        class _C:
+            async def get(self, url: str):
+                if url.endswith("/api/version"):
+                    return _Resp(200, {"version": "0.40.25"})
+                if url.endswith("/api/tags"):
+                    return _Resp(200, tags_payload)
+                return _Resp(200, ps_payload)
+
+            async def post(self, url: str, json: dict):
+                post_calls.append({"url": url, "json": json})
+                return _Resp(200, {"done": True})
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        return _C()
+
+    # 1. Malformed /api/tags entry -> installed=None, status=unknown, load refused with no POST
+    post_calls: list[dict] = []
+    bad_tags = {"models": [{"name": "qwen2.5:3b"}, {"name": "   "}]}
+    with (
+        patch(
+            "app.core.resource_monitor.httpx.AsyncClient",
+            return_value=_make_client(bad_tags, {"models": []}, post_calls),
+        ),
+        patch("app.core.model_lifecycle.httpx.AsyncClient", return_value=_make_client(bad_tags, {"models": []}, post_calls)),
+    ):
+        a = asyncio.run(assess_configured_model(s, coordinator=coord))
+    assert a["installed"] is None
+    assert a["loaded"] is False
+    assert a["status"] == "unknown"
+    assert a["can_load"] is False
+
+    with (
+        patch(
+            "app.core.resource_monitor.httpx.AsyncClient",
+            return_value=_make_client(bad_tags, {"models": []}, post_calls),
+        ),
+        patch("app.core.model_lifecycle.httpx.AsyncClient", return_value=_make_client(bad_tags, {"models": []}, post_calls)),
+    ):
+        code, body = asyncio.run(load_configured_model(s, coordinator=coord))
+    assert code == 502 and body["status"] == "runtime_state_unknown"
+    assert post_calls == []
+
+    # 2. Malformed /api/ps entry -> loaded=None, status=unknown, unload refused (NOT already_unloaded) with no POST
+    bad_ps = {"models": [{"name": "qwen2.5:3b"}, None]}
+    with patch(
+        "app.core.resource_monitor.httpx.AsyncClient",
+        return_value=_make_client({"models": [{"name": "qwen2.5:3b"}]}, bad_ps, post_calls),
+    ):
+        a_ps = asyncio.run(assess_configured_model(s, coordinator=coord))
+    assert a_ps["installed"] is True
+    assert a_ps["loaded"] is None
+    assert a_ps["status"] == "unknown"
+    assert a_ps["can_load"] is False
+    assert a_ps["can_unload"] is False
+
+    with (
+        patch(
+            "app.core.resource_monitor.httpx.AsyncClient",
+            return_value=_make_client({"models": [{"name": "qwen2.5:3b"}]}, bad_ps, post_calls),
+        ),
+        patch(
+            "app.core.model_lifecycle.httpx.AsyncClient",
+            return_value=_make_client({"models": [{"name": "qwen2.5:3b"}]}, bad_ps, post_calls),
+        ),
+    ):
+        code, body = asyncio.run(unload_configured_model(s, coordinator=coord))
+    assert code == 502 and body["status"] == "runtime_state_unknown"
+    assert body["loaded"] is None
+    assert post_calls == []
+
+    # 3. Post-load with malformed /api/ps entry -> verification_failed
+    post_calls = []
+    with (
+        patch(
+            "app.core.resource_monitor.httpx.AsyncClient",
+            side_effect=[
+                _make_client({"models": [{"name": "qwen2.5:3b"}]}, {"models": []}, post_calls),
+                _make_client({"models": [{"name": "qwen2.5:3b"}]}, bad_ps, post_calls),
+            ],
+        ),
+        patch(
+            "app.core.model_lifecycle.httpx.AsyncClient",
+            return_value=_make_client({"models": [{"name": "qwen2.5:3b"}]}, {"models": []}, post_calls),
+        ),
+    ):
+        code, body = asyncio.run(load_configured_model(s, coordinator=coord))
+    assert code == 502 and body["ok"] is False and body["status"] == "verification_failed"
+    assert len(post_calls) == 1

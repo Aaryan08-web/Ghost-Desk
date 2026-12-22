@@ -334,6 +334,107 @@ def test_ollama_tags_and_ps_parse_errors_and_valid_empty_lists() -> None:
         assert asyncio.run(discover_ollama_runtime("http://127.0.0.1:11434", "qwen2.5:3b"))["ps_status"] == "timeout"
 
 
+@pytest.mark.parametrize(
+    "bad_models",
+    [
+        [None],
+        ["qwen2.5:3b"],
+        [123],
+        [{}],
+        [{"size": 100}],
+        [{"name": ""}],
+        [{"name": "   "}],
+        [{"name": 123}],
+        [{"name": True}],
+        [{"name": "qwen2.5:3b"}, {"name": ""}],
+        [{"name": "qwen2.5:3b"}, None],
+    ],
+)
+def test_ollama_malformed_model_entries_rejected_for_tags_and_ps(
+    bad_models: list,
+) -> None:
+    class _Resp:
+        def __init__(self, status_code: int, payload) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def _client(tags_payload, ps_payload):
+        class _C:
+            async def get(self, url: str):
+                if url.endswith("/api/version"):
+                    return _Resp(200, {"version": "0.40.25"})
+                if url.endswith("/api/tags"):
+                    return _Resp(200, tags_payload)
+                return _Resp(200, ps_payload)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        return _C()
+
+    # Malformed /api/tags entry rejects entire list as parse_error
+    with patch(
+        "app.core.resource_monitor.httpx.AsyncClient",
+        return_value=_client({"models": bad_models}, {"models": []}),
+    ):
+        r_tags = asyncio.run(discover_ollama_runtime("http://127.0.0.1:11434", "qwen2.5:3b"))
+    assert r_tags["tags_status"] == "parse_error"
+    assert r_tags["installed_models"] == []
+    assert r_tags["ps_status"] == "ok"
+    assert r_tags["status"] == "partial"
+
+    # Malformed /api/ps entry rejects entire list as parse_error
+    with patch(
+        "app.core.resource_monitor.httpx.AsyncClient",
+        return_value=_client({"models": []}, {"models": bad_models}),
+    ):
+        r_ps = asyncio.run(discover_ollama_runtime("http://127.0.0.1:11434", "qwen2.5:3b"))
+    assert r_ps["ps_status"] == "parse_error"
+    assert r_ps["running_models"] == []
+    assert r_ps["tags_status"] == "ok"
+    assert r_ps["status"] == "partial"
+
+
+def test_ollama_valid_model_entry_trims_name_and_ignores_bool_size() -> None:
+    class _Resp:
+        def __init__(self, status_code: int, payload) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class _C:
+        async def get(self, url: str):
+            if url.endswith("/api/version"):
+                return _Resp(200, {"version": "0.40.25"})
+            if url.endswith("/api/tags"):
+                return _Resp(200, {"models": [{"name": " qwen2.5:3b ", "size": True}]})
+            return _Resp(200, {"models": [{"name": " qwen2.5:3b ", "size": 100, "size_vram": False}]})
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    with patch("app.core.resource_monitor.httpx.AsyncClient", return_value=_C()):
+        result = asyncio.run(discover_ollama_runtime("http://127.0.0.1:11434", "qwen2.5:3b"))
+    assert result["tags_status"] == "ok"
+    assert result["ps_status"] == "ok"
+    assert result["installed_models"][0]["name"] == "qwen2.5:3b"
+    assert result["installed_models"][0]["size_bytes"] is None
+    assert result["running_models"][0]["name"] == "qwen2.5:3b"
+    assert result["running_models"][0]["size_bytes"] == 100
+    assert result["running_models"][0]["size_vram_bytes"] is None
+
+
 def test_runtime_diagnostics_endpoint_auth_schema_and_read_only(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

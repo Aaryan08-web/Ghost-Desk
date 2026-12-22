@@ -331,19 +331,41 @@ def discover_gpu_info() -> dict[str, Any]:
     }
 
 
+def _validate_model_entry(entry: object) -> tuple[dict[str, Any], str]:
+    """Validate a single entry from Ollama ``/api/tags`` or ``/api/ps``.
+
+    Every entry must be a dict with a non-empty string ``name`` after trimming.
+    Raises ``ValueError`` on malformed entries without exposing raw payload data.
+    """
+    if not isinstance(entry, dict):
+        raise ValueError("Invalid model entry.")
+    raw_name = entry.get("name")
+    if not isinstance(raw_name, str):
+        raise ValueError("Invalid model entry.")
+    cleaned_name = raw_name.strip()
+    if not cleaned_name:
+        raise ValueError("Invalid model entry.")
+    return entry, cleaned_name
+
+
+def _extract_optional_size(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value)
+
+
 def _extract_installed_models(payload: object) -> list[dict[str, Any]]:
-    raw_models = payload.get("models", []) if isinstance(payload, dict) else []
+    raw_models = payload.get("models") if isinstance(payload, dict) else None
+    if not isinstance(raw_models, list):
+        raise ValueError("Invalid models list.")
     installed: list[dict[str, Any]] = []
-    for entry in raw_models:
-        if not isinstance(entry, dict) or not entry.get("name"):
-            continue
+    for raw_entry in raw_models:
+        entry, name = _validate_model_entry(raw_entry)
         details = entry.get("details") if isinstance(entry.get("details"), dict) else {}
-        size_raw = entry.get("size")
-        size_bytes = int(size_raw) if isinstance(size_raw, (int, float)) else None
         installed.append(
             {
-                "name": str(entry["name"]),
-                "size_bytes": size_bytes,
+                "name": name,
+                "size_bytes": _extract_optional_size(entry.get("size")),
                 "family": str(details["family"]) if details.get("family") else None,
                 "parameter_size": (
                     str(details["parameter_size"]) if details.get("parameter_size") else None
@@ -360,18 +382,17 @@ def _extract_installed_models(payload: object) -> list[dict[str, Any]]:
 
 
 def _extract_running_models(payload: object) -> list[dict[str, Any]]:
-    raw_models = payload.get("models", []) if isinstance(payload, dict) else []
+    raw_models = payload.get("models") if isinstance(payload, dict) else None
+    if not isinstance(raw_models, list):
+        raise ValueError("Invalid models list.")
     running: list[dict[str, Any]] = []
-    for entry in raw_models:
-        if not isinstance(entry, dict) or not entry.get("name"):
-            continue
-        size_raw = entry.get("size")
-        vram_raw = entry.get("size_vram")
+    for raw_entry in raw_models:
+        entry, name = _validate_model_entry(raw_entry)
         running.append(
             {
-                "name": str(entry["name"]),
-                "size_bytes": int(size_raw) if isinstance(size_raw, (int, float)) else None,
-                "size_vram_bytes": int(vram_raw) if isinstance(vram_raw, (int, float)) else None,
+                "name": name,
+                "size_bytes": _extract_optional_size(entry.get("size")),
+                "size_vram_bytes": _extract_optional_size(entry.get("size_vram")),
                 "expires_at": str(entry["expires_at"]) if entry.get("expires_at") else None,
             }
         )
@@ -385,10 +406,10 @@ def _parse_models_endpoint(
 ) -> tuple[str, list[dict[str, Any]]]:
     """Validate an Ollama ``/api/tags`` or ``/api/ps`` response strictly.
 
-    Never turns a missing, failed, timed-out, or malformed response into an
-    empty model list. Returns ``(status, models)`` where ``status`` is one of
-    ``'ok'``, ``'http_error'``, ``'timeout'``, ``'unavailable'``, or
-    ``'parse_error'``.
+    Never turns a missing, failed, timed-out, or malformed response (including
+    any malformed entry in ``models``) into an empty or partial model list.
+    Returns ``(status, models)`` where ``status`` is one of ``'ok'``,
+    ``'http_error'``, ``'timeout'``, ``'unavailable'``, or ``'parse_error'``.
     """
     if isinstance(resp, httpx.TimeoutException):
         return "timeout", []
@@ -403,7 +424,11 @@ def _parse_models_endpoint(
         return "parse_error", []
     if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
         return "parse_error", []
-    return "ok", extractor(payload)
+    try:
+        models = extractor(payload)
+    except ValueError:
+        return "parse_error", []
+    return "ok", models
 
 
 async def discover_ollama_runtime(
