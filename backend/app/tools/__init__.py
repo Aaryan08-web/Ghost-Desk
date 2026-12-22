@@ -28,6 +28,7 @@ from app.tools.policy import (
     PolicyGateway,
     PolicyReasonCode,
     PolicyRules,
+    PolicyValidationError,
     RiskPolicyOutcome,
 )
 from app.tools.registry import ToolRegistry, build_default_registry
@@ -44,6 +45,7 @@ __all__ = [
     "PolicyGateway",
     "PolicyReasonCode",
     "PolicyRules",
+    "PolicyValidationError",
     "RiskPolicyOutcome",
     "ToolArgumentModel",
     "ToolArgumentValidationError",

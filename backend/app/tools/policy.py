@@ -164,11 +164,41 @@ class PolicyContext(BaseModel):
         return frozenset(validated)
 
 
+class PolicyValidationError(BaseModel):
+    """Immutable sanitized validation error entry stored in ``PolicyDecision``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    type: str
+    loc: tuple[str | int, ...] = ()
+    msg: str
+
+    @field_validator("loc")
+    @classmethod
+    def _validate_loc(cls, value: tuple[str | int, ...]) -> tuple[str | int, ...]:
+        cleaned: list[str | int] = []
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, (str, int)):
+                cleaned.append("?")
+            else:
+                cleaned.append(item)
+        return tuple(cleaned)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a fresh, JSON-compatible copy of this error entry."""
+        return {
+            "type": self.type,
+            "loc": list(self.loc),
+            "msg": self.msg,
+        }
+
+
 class PolicyDecision(BaseModel):
     """Immutable structured authorization decision for a proposed tool call.
 
     ``status == ALLOW`` indicates policy authorization only; it does not invoke
-    or execute any tool handler.
+    or execute any tool handler. All nested fields (including
+    ``validation_errors`` and ``validated_call``) are deeply immutable.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -182,7 +212,7 @@ class PolicyDecision(BaseModel):
     required_scopes: tuple[PermissionScope, ...] = ()
     missing_scopes: tuple[PermissionScope, ...] = ()
     validated_call: ValidatedToolCall | None = None
-    validation_errors: tuple[dict[str, Any], ...] = ()
+    validation_errors: tuple[PolicyValidationError, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Return a fresh, JSON-serializable representation of this decision."""
@@ -200,12 +230,12 @@ class PolicyDecision(BaseModel):
                 if self.validated_call is not None
                 else None
             ),
-            "validation_errors": [dict(err) for err in self.validation_errors],
+            "validation_errors": [err.to_dict() for err in self.validation_errors],
         }
 
 
 class PolicyGateway:
-    """Deny-by-default authorization gateway over a trusted ``ToolRegistry``.
+    """Deny-by-default authorization gateway over a trusted, frozen ``ToolRegistry``.
 
     Always performs registry lookup and raw argument validation itself. Never
     accepts caller-supplied ``ValidatedToolCall`` objects, model-supplied risk
@@ -215,6 +245,8 @@ class PolicyGateway:
     def __init__(self, registry: ToolRegistry) -> None:
         if not isinstance(registry, ToolRegistry):
             raise TypeError("PolicyGateway requires a trusted ToolRegistry instance.")
+        if not registry.is_frozen:
+            raise ValueError("PolicyGateway requires a frozen ToolRegistry.")
         self._registry = registry
 
     def evaluate(
@@ -291,6 +323,14 @@ class PolicyGateway:
                 message="Proposed tool is not registered.",
             )
         except ToolArgumentValidationError as exc:
+            immutable_errors = tuple(
+                PolicyValidationError(
+                    type=str(err.get("type", "validation_error")),
+                    loc=tuple(err.get("loc", ())),
+                    msg=str(err.get("msg", "Invalid argument value.")),
+                )
+                for err in exc.errors
+            )
             return PolicyDecision(
                 status=PolicyDecisionStatus.DENY,
                 reason_code=PolicyReasonCode.INVALID_ARGUMENTS,
@@ -299,7 +339,7 @@ class PolicyGateway:
                 tool_version=definition.version,
                 risk_level=definition.risk_level,
                 required_scopes=required_scopes,
-                validation_errors=exc.errors,
+                validation_errors=immutable_errors,
             )
 
         # 5. Use trusted metadata from the registry-produced ValidatedToolCall.

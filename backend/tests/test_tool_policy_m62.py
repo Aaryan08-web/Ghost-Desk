@@ -135,7 +135,7 @@ def test_argument_validation_and_secret_redaction_in_decisions() -> None:
     d_missing = gateway.evaluate("fs.read", {}, ctx)
     assert d_missing.status is PolicyDecisionStatus.DENY
     assert d_missing.reason_code is PolicyReasonCode.INVALID_ARGUMENTS
-    assert any(e["type"] == "missing" for e in d_missing.validation_errors)
+    assert any(e.type == "missing" for e in d_missing.validation_errors)
 
     # Extra / smuggled fields rejected
     d_extra = gateway.evaluate(
@@ -145,7 +145,7 @@ def test_argument_validation_and_secret_redaction_in_decisions() -> None:
     )
     assert d_extra.status is PolicyDecisionStatus.DENY
     assert d_extra.reason_code is PolicyReasonCode.INVALID_ARGUMENTS
-    assert any(e["type"] == "extra_forbidden" for e in d_extra.validation_errors)
+    assert any(e.type == "extra_forbidden" for e in d_extra.validation_errors)
 
     # Wrong type / non-dict envelope
     assert gateway.evaluate("fs.read", {"path": 123}, ctx).reason_code is PolicyReasonCode.INVALID_ARGUMENTS
@@ -253,3 +253,56 @@ def test_forged_validated_call_cannot_bypass_gateway() -> None:
     # Gateway exposes no execution methods
     for forbidden in ("execute", "run", "call", "invoke", "dispatch"):
         assert not hasattr(gateway, forbidden)
+
+
+def test_policy_decision_validation_errors_are_deeply_immutable() -> None:
+    gateway = PolicyGateway(_sample_registry())
+    ctx = _ctx(frozenset({PermissionScope.FILESYSTEM_READ}))
+
+    decision = gateway.evaluate("fs.read", {}, ctx)
+    assert decision.reason_code is PolicyReasonCode.INVALID_ARGUMENTS
+    assert len(decision.validation_errors) == 1
+
+    err_entry = decision.validation_errors[0]
+    assert isinstance(err_entry.loc, tuple)
+
+    # Error entry fields and nested loc tuple cannot be mutated.
+    with pytest.raises(ValidationError):
+        err_entry.type = "tampered"  # type: ignore[misc]
+    with pytest.raises(ValidationError):
+        err_entry.msg = "tampered"  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        err_entry.loc[0] = "tampered"  # type: ignore[index]
+
+    # Mutating to_dict() copy must not affect the decision or subsequent exports.
+    exported_one = decision.to_dict()
+    exported_one["validation_errors"][0]["type"] = "tampered"
+    exported_one["validation_errors"][0]["loc"].append("extra")
+    exported_two = decision.to_dict()
+    assert exported_two["validation_errors"][0]["type"] == "missing"
+    assert exported_two["validation_errors"][0]["loc"] == ["path"]
+    assert json.loads(json.dumps(exported_two)) == exported_two
+
+
+def test_policy_gateway_requires_frozen_registry() -> None:
+    # Mutable registry must be rejected.
+    mutable_reg = ToolRegistry()
+    mutable_reg.register(
+        _make_tool("fs.read", ToolRiskLevel.READ_ONLY, frozenset({PermissionScope.FILESYSTEM_READ}))
+    )
+    assert mutable_reg.is_frozen is False
+    with pytest.raises(ValueError, match="frozen"):
+        PolicyGateway(mutable_reg)
+
+    # Non-registry objects must be rejected.
+    with pytest.raises(TypeError):
+        PolicyGateway({})  # type: ignore[arg-type]
+
+    # Explicitly frozen registry and default empty registry succeed.
+    mutable_reg.freeze()
+    assert mutable_reg.is_frozen is True
+    gw = PolicyGateway(mutable_reg)
+    assert gw.evaluate("fs.read", {"path": "README.md"}, _ctx(frozenset({PermissionScope.FILESYSTEM_READ}))).status is PolicyDecisionStatus.ALLOW
+
+    default_gw = PolicyGateway(build_default_registry())
+    assert default_gw.evaluate("fs.read", {"path": "README.md"}, _ctx(frozenset(PermissionScope))).status is PolicyDecisionStatus.DENY
