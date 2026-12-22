@@ -11,6 +11,7 @@ from enum import Enum
 import json
 import math
 import re
+from types import MappingProxyType
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -161,6 +162,8 @@ class ToolDefinition(BaseModel):
             raise ValueError("Tool input_model must set extra='forbid'.")
         if cfg.get("strict") is not True:
             raise ValueError("Tool input_model must set strict=True.")
+        if cfg.get("frozen") is not True:
+            raise ValueError("Tool input_model must set frozen=True.")
         return value
 
 
@@ -178,11 +181,39 @@ class ToolMetadata(BaseModel):
     enabled: bool
 
 
+def _freeze_json_value(value: Any) -> Any:
+    """Recursively convert JSON-compatible structures into immutable views."""
+    if isinstance(value, dict):
+        return MappingProxyType({k: _freeze_json_value(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_json_value(item) for item in value)
+    return value
+
+
+def serialize_canonical_arguments(raw_arguments: object) -> str:
+    """Validate and serialize arguments to a canonical, bounded JSON string."""
+    envelope = validate_raw_argument_envelope(raw_arguments)
+    return json.dumps(
+        envelope,
+        sort_keys=True,
+        allow_nan=False,
+        separators=(",", ":"),
+    )
+
+
 class ValidatedToolCall(BaseModel):
     """Immutable result of validating proposed arguments against a trusted tool.
 
     ``version``, ``risk_level``, and ``required_scopes`` always originate from
     the trusted registry definition — never from untrusted caller/model input.
+    Validated arguments are stored internally as canonical JSON
+    (``canonical_arguments_json``) so neither the outer model nor any nested
+    mapping/sequence can be mutated after validation.
+
+    - Use ``call.arguments`` for a recursively immutable read-only view
+      (``MappingProxyType`` / ``tuple``).
+    - Use ``call.arguments_copy()`` for a fresh, independent JSON-compatible
+      ``dict`` copy.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -191,7 +222,28 @@ class ValidatedToolCall(BaseModel):
     version: str
     risk_level: ToolRiskLevel
     required_scopes: tuple[PermissionScope, ...]
-    arguments: dict[str, Any]
+    canonical_arguments_json: str
+
+    @field_validator("canonical_arguments_json")
+    @classmethod
+    def _validate_canonical_json(cls, value: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError("canonical_arguments_json must be a JSON object string.")
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("canonical_arguments_json must be valid JSON.") from exc
+        return serialize_canonical_arguments(parsed)
+
+    @property
+    def arguments(self) -> MappingProxyType[str, Any]:
+        """Return a recursively immutable read-only view of the validated arguments."""
+        parsed = json.loads(self.canonical_arguments_json)
+        return _freeze_json_value(parsed)
+
+    def arguments_copy(self) -> dict[str, Any]:
+        """Return a fresh, independent JSON-compatible dict copy of the arguments."""
+        return json.loads(self.canonical_arguments_json)
 
 
 def _validate_json_value(value: object, *, depth: int, seen: set[int]) -> None:

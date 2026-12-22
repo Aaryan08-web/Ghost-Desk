@@ -7,7 +7,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
-from pydantic import ConfigDict, Field, ValidationError
+from pydantic import ConfigDict, Field, ValidationError, field_validator
 import pytest
 
 from app.main import app
@@ -181,7 +181,12 @@ def test_strict_argument_validation_and_error_redaction() -> None:
     assert call.version == "1.2.0"
     assert call.risk_level is ToolRiskLevel.READ_ONLY
     assert call.required_scopes == (PermissionScope.FILESYSTEM_READ,)
-    assert call.arguments == {
+    assert dict(call.arguments) == {
+        "path": "docs/ROADMAP.md",
+        "max_lines": 25,
+        "include_hidden": True,
+    }
+    assert call.arguments_copy() == {
         "path": "docs/ROADMAP.md",
         "max_lines": 25,
         "include_hidden": True,
@@ -312,7 +317,11 @@ def test_security_boundaries_no_model_registration_or_execution() -> None:
         model_config = ConfigDict(extra="forbid", strict=False, frozen=True)
         x: int
 
-    for bad_model in (ToolArgumentModel, _WeakExtraArgs, _WeakStrictArgs, dict):
+    class WeakFrozenArgs(ToolArgumentModel):
+        model_config = ConfigDict(extra="forbid", strict=True, frozen=False)
+        path: str
+
+    for bad_model in (ToolArgumentModel, _WeakExtraArgs, _WeakStrictArgs, WeakFrozenArgs, dict):
         with pytest.raises(ValidationError):
             ToolDefinition(
                 name="weak.tool",
@@ -338,6 +347,86 @@ def test_security_boundaries_no_model_registration_or_execution() -> None:
     for forbidden_attr in ("execute", "run", "call", "invoke", "dispatch", "handlers"):
         assert not hasattr(default_reg, forbidden_attr)
         assert not hasattr(_read_tool(), forbidden_attr)
+
+
+def test_validated_call_is_deeply_immutable_and_independent() -> None:
+    nested_def = ToolDefinition(
+        name="data.inspect",
+        description="Inspect bounded structured data.",
+        risk_level=ToolRiskLevel.READ_ONLY,
+        input_model=_SampleNestedArgs,
+    )
+    registry = ToolRegistry.from_definitions([nested_def])
+
+    original_input: dict[str, Any] = {
+        "payload": {
+            "meta": {"owner": "ghost"},
+            "items": ["a", "b"],
+        }
+    }
+    call = registry.validate_arguments("data.inspect", original_input)
+
+    # Mutating the caller's original dict/list does not affect the validated call.
+    original_input["payload"]["meta"]["owner"] = "tampered"
+    original_input["payload"]["items"].append("c")
+
+    view = call.arguments
+    assert view["payload"]["meta"]["owner"] == "ghost"
+    assert view["payload"]["items"] == ("a", "b")
+
+    # Top-level, nested mapping, and nested sequence mutation must fail.
+    with pytest.raises(TypeError):
+        view["payload"] = {}  # type: ignore[index]
+    with pytest.raises(TypeError):
+        view["payload"]["meta"]["owner"] = "evil"
+    assert isinstance(view["payload"]["items"], tuple)
+    with pytest.raises(TypeError):
+        view["payload"]["items"][0] = "z"
+
+    # Mutating arguments_copy() does not affect internal canonical storage.
+    copy_one = call.arguments_copy()
+    copy_one["payload"]["meta"]["owner"] = "changed-in-copy"
+    copy_one["payload"]["items"].append("x")
+    copy_two = call.arguments_copy()
+    assert copy_two["payload"]["meta"]["owner"] == "ghost"
+    assert copy_two["payload"]["items"] == ["a", "b"]
+    assert call.canonical_arguments_json == '{"payload":{"items":["a","b"],"meta":{"owner":"ghost"}}}'
+
+
+def test_custom_validator_message_cannot_leak_secret() -> None:
+    import json
+
+    class _SecretCheckingArgs(ToolArgumentModel):
+        token: str
+
+        @field_validator("token")
+        @classmethod
+        def _reject_token(cls, value: str) -> str:
+            raise ValueError(f"Rejected secret token value: {value}")
+
+    tool_def = ToolDefinition(
+        name="auth.check_sample",
+        description="Sample custom validator redaction test.",
+        risk_level=ToolRiskLevel.READ_ONLY,
+        input_model=_SecretCheckingArgs,
+    )
+    registry = ToolRegistry.from_definitions([tool_def])
+    secret = "sk-custom-validator-secret-98765"
+
+    with pytest.raises(ToolArgumentValidationError) as exc_info:
+        registry.validate_arguments("auth.check_sample", {"token": secret})
+
+    err = exc_info.value
+    assert secret not in str(err)
+    assert secret not in repr(err.errors)
+    assert secret not in json.dumps(err.errors)
+    assert err.errors == (
+        {
+            "type": "value_error",
+            "loc": ["token"],
+            "msg": "Value failed validation.",
+        },
+    )
 
 
 def test_chat_endpoint_does_not_invoke_tools() -> None:

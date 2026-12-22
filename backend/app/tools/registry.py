@@ -24,20 +24,54 @@ from app.tools.contracts import (
     ToolRegistryError,
     UnknownToolError,
     ValidatedToolCall,
+    serialize_canonical_arguments,
     validate_raw_argument_envelope,
 )
 
 
+_SAFE_VALIDATION_MESSAGES: dict[str, str] = {
+    "missing": "Required field is missing.",
+    "extra_forbidden": "Unexpected field is not allowed.",
+    "string_type": "Expected a string value.",
+    "int_type": "Expected an integer value.",
+    "bool_type": "Expected a boolean value.",
+    "float_type": "Expected a numeric value.",
+    "dict_type": "Expected an object value.",
+    "list_type": "Expected a list value.",
+    "string_too_short": "String value is shorter than allowed.",
+    "string_too_long": "String value exceeds maximum length.",
+    "greater_than_equal": "Numeric value is below the minimum allowed.",
+    "less_than_equal": "Numeric value exceeds the maximum allowed.",
+    "greater_than": "Numeric value is too small.",
+    "less_than": "Numeric value is too large.",
+    "value_error": "Value failed validation.",
+    "assertion_error": "Value failed validation.",
+}
+
+
 def _sanitize_validation_errors(exc: ValidationError) -> list[dict[str, Any]]:
-    """Strip submitted values, context, and URLs from Pydantic validation errors."""
-    return [
-        {
-            "type": str(err.get("type", "validation_error")),
-            "loc": list(err.get("loc", ())),
-            "msg": str(err.get("msg", "Invalid argument.")),
-        }
-        for err in exc.errors()
-    ]
+    """Return safe validation error metadata without Pydantic messages or raw inputs.
+
+    Custom validators can embed submitted values inside ``err["msg"]``. Only
+    known error categories are mapped to static messages; ``msg``, ``input``,
+    ``ctx``, and ``url`` from Pydantic are never preserved.
+    """
+    sanitized: list[dict[str, Any]] = []
+    for err in exc.errors():
+        err_type = str(err.get("type", "validation_error"))
+        safe_loc = [
+            item if isinstance(item, (str, int)) and not isinstance(item, bool) else "?"
+            for item in err.get("loc", ())
+        ]
+        safe_msg = _SAFE_VALIDATION_MESSAGES.get(err_type, "Invalid argument value.")
+        sanitized.append(
+            {
+                "type": err_type,
+                "loc": safe_loc,
+                "msg": safe_msg,
+            }
+        )
+    return sanitized
 
 
 def _to_metadata(definition: ToolDefinition) -> ToolMetadata:
@@ -167,7 +201,9 @@ class ToolRegistry:
             version=definition.version,
             risk_level=definition.risk_level,
             required_scopes=tuple(sorted(definition.required_scopes, key=lambda s: s.value)),
-            arguments=validated.model_dump(mode="json"),
+            canonical_arguments_json=serialize_canonical_arguments(
+                validated.model_dump(mode="json")
+            ),
         )
 
 
