@@ -59,6 +59,8 @@ from app.tools import (
     ApprovalService,
     ApprovalStatus,
     ApprovalTransitionError,
+    AuditEventType,
+    AuditService,
     DEFAULT_APPROVAL_TTL_SECONDS,
     MAX_APPROVAL_TTL_SECONDS,
     PolicyContext,
@@ -943,3 +945,35 @@ async def deny_tool_request(approval_id: str):
             detail={"reason_code": exc.reason_code, "message": str(exc)},
         ) from exc
     return record.to_public_dict()
+
+
+def get_audit_service() -> AuditService:
+    """Return the read-only AuditService backed by the configured SQLite DB."""
+    return AuditService()
+
+
+@router.get("/audit/events")
+async def list_audit_events(
+    event_type: AuditEventType | None = None,
+    approval_id: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+):
+    if limit < 1 or limit > 200:
+        raise HTTPException(status_code=422, detail="limit must be between 1 and 200.")
+    if offset < 0:
+        raise HTTPException(status_code=422, detail="offset must be non-negative.")
+    service = get_audit_service()
+    events = service.list_events(
+        event_type=event_type,
+        approval_id=approval_id,
+        limit=limit,
+        offset=offset,
+    )
+    verification = service.verify_chain()
+    return {
+        "events": [event.to_public_dict() for event in events],
+        "chain": verification.to_dict(),
+        "limit": limit,
+        "offset": offset,
+    }

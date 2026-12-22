@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react'
 import { ApprovalsView } from './ApprovalsView'
+import { AuditView } from './AuditView'
 import { MarkdownMessage } from './MarkdownMessage'
 import { SettingsView, type SettingsSnapshot } from './SettingsView'
 import { parseSseStream } from './streaming'
@@ -80,7 +81,7 @@ function apiFetch(path: string, token: string, init?: RequestInit): Promise<Resp
 
 export default function App() {
   const [messages, setMessages] = useState<Message[]>([WELCOME_MESSAGE])
-  const [activeView, setActiveView] = useState<'assistant' | 'approvals' | 'settings'>('assistant')
+  const [activeView, setActiveView] = useState<'assistant' | 'approvals' | 'audit' | 'settings'>('assistant')
   const [text, setText] = useState('')
   const [provider, setProvider] = useState<'local' | 'cloud'>('local')
   const [conversationId, setConversationId] = useState<string>()
@@ -822,6 +823,14 @@ export default function App() {
       </button>
       <button
         type="button"
+        className={`nav navBtn${activeView === 'audit' ? ' active' : ''}`}
+        onClick={() => setActiveView('audit')}
+        aria-current={activeView === 'audit' ? 'page' : undefined}
+      >
+        <Activity size={17}/> Audit
+      </button>
+      <button
+        type="button"
         className="newChatBtn"
         onClick={() => { void handleNewChat() }}
         disabled={!chatEnabled || conversationActionBusy || busy}
@@ -1002,6 +1011,11 @@ export default function App() {
         />
       ) : activeView === 'approvals' ? (
         <ApprovalsView
+          apiToken={getValidSession()?.api_token ?? null}
+          apiFetch={apiFetch}
+        />
+      ) : activeView === 'audit' ? (
+        <AuditView
           apiToken={getValidSession()?.api_token ?? null}
           apiFetch={apiFetch}
         />

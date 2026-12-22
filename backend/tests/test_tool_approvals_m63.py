@@ -341,10 +341,10 @@ def test_migration_v3_preserves_existing_data(tmp_path: Path) -> None:
         db.execute("INSERT INTO messages (conversation_id, role, content) VALUES ('c1', 'user', 'hello')")
         db.execute("INSERT INTO app_settings (key, value) VALUES ('default_provider', 'local')")
 
-    # Now migrate to v3
+    # Now migrate to latest (v4 includes v3 tool_approvals + v4 tool_audit_events)
     initialize_database(db_path)
     with connect(db_path) as db:
-        assert get_schema_version(db) == 3
+        assert get_schema_version(db) == MIGRATIONS[-1].version
         assert db.execute("SELECT title FROM conversations WHERE id='c1'").fetchone()[0] == "Keep me"
         assert db.execute("SELECT content FROM messages WHERE conversation_id='c1'").fetchone()[0] == "hello"
         assert db.execute("SELECT value FROM app_settings WHERE key='default_provider'").fetchone()[0] == "local"

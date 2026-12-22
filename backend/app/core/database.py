@@ -167,6 +167,74 @@ def _apply_tool_approvals_table(db: sqlite3.Connection) -> None:
     )
 
 
+def _apply_tool_audit_events_table(db: sqlite3.Connection) -> None:
+    """Migration 4: add append-only, hash-chained safety audit trail table."""
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS tool_audit_events (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id TEXT NOT NULL UNIQUE,
+            event_type TEXT NOT NULL CHECK(
+                event_type IN (
+                    'approval_requested',
+                    'approval_approved',
+                    'approval_denied',
+                    'approval_expired',
+                    'approval_revoked',
+                    'approval_consumed'
+                )
+            ),
+            occurred_at TEXT NOT NULL,
+            principal_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            approval_id TEXT,
+            tool_name TEXT,
+            tool_version TEXT,
+            risk_level TEXT CHECK(
+                risk_level IS NULL OR risk_level IN (
+                    'read_only',
+                    'reversible_write',
+                    'external_side_effect',
+                    'destructive'
+                )
+            ),
+            required_scopes_json TEXT NOT NULL,
+            action_digest TEXT,
+            prev_event_hash TEXT NOT NULL,
+            event_hash TEXT NOT NULL UNIQUE
+        )"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_tool_audit_events_occurred_at
+        ON tool_audit_events (occurred_at DESC, seq DESC)"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_tool_audit_events_event_type
+        ON tool_audit_events (event_type, seq DESC)"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_tool_audit_events_approval_id
+        ON tool_audit_events (approval_id, seq ASC)"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_tool_audit_events_principal_session
+        ON tool_audit_events (principal_id, session_id, seq DESC)"""
+    )
+    db.execute(
+        """CREATE TRIGGER IF NOT EXISTS trg_tool_audit_events_no_update
+        BEFORE UPDATE ON tool_audit_events
+        BEGIN
+            SELECT RAISE(ABORT, 'tool_audit_events is append-only');
+        END"""
+    )
+    db.execute(
+        """CREATE TRIGGER IF NOT EXISTS trg_tool_audit_events_no_delete
+        BEFORE DELETE ON tool_audit_events
+        BEGIN
+            SELECT RAISE(ABORT, 'tool_audit_events is append-only');
+        END"""
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         version=1,
@@ -182,6 +250,11 @@ MIGRATIONS: tuple[Migration, ...] = (
         version=3,
         name="add_tool_approvals_table",
         apply=_apply_tool_approvals_table,
+    ),
+    Migration(
+        version=4,
+        name="add_tool_audit_events_table",
+        apply=_apply_tool_audit_events_table,
     ),
 )
 

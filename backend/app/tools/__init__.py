@@ -20,6 +20,17 @@ from app.tools.approvals import (
     build_canonical_action_payload,
     compute_action_digest,
 )
+from app.tools.audit import (
+    AUDIT_HASH_VERSION,
+    GENESIS_PREV_HASH,
+    AuditChainVerification,
+    AuditEvent,
+    AuditEventType,
+    AuditService,
+    append_audit_event_in_tx,
+    build_canonical_audit_payload,
+    compute_audit_event_hash,
+)
 from app.tools.contracts import (
     MAX_ARGUMENT_BYTES,
     MAX_ARGUMENT_DEPTH,
@@ -51,6 +62,8 @@ from app.tools.registry import ToolRegistry, build_default_registry
 __all__ = [
     "ACTION_DIGEST_VERSION",
     "DEFAULT_APPROVAL_TTL_SECONDS",
+    "AUDIT_HASH_VERSION",
+    "GENESIS_PREV_HASH",
     "MAX_APPROVAL_TTL_SECONDS",
     "MAX_ARGUMENT_BYTES",
     "MAX_ARGUMENT_DEPTH",
@@ -62,6 +75,10 @@ __all__ = [
     "ApprovalService",
     "ApprovalStatus",
     "ApprovalTransitionError",
+    "AuditChainVerification",
+    "AuditEvent",
+    "AuditEventType",
+    "AuditService",
     "DuplicateToolError",
     "InvalidToolDefinitionError",
     "PermissionScope",
@@ -83,7 +100,10 @@ __all__ = [
     "ToolRiskLevel",
     "UnknownToolError",
     "ValidatedToolCall",
+    "append_audit_event_in_tx",
     "build_canonical_action_payload",
+    "build_canonical_audit_payload",
     "build_default_registry",
     "compute_action_digest",
+    "compute_audit_event_hash",
 ]

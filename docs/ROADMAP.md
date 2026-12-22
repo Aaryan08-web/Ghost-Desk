@@ -11,7 +11,7 @@ This plan is the execution checklist for the repository README. Milestones are s
 | 3 | Secure API & Data Foundation | Complete |
 | 4 | Complete Desktop Chat Experience | Complete |
 | 5 | Hybrid AI Runtime & Resource Manager | Complete |
-| 6 | Safety Core, Permissions & Audit | In Progress (M6.1–M6.3 complete) |
+| 6 | Safety Core, Permissions & Audit | In Progress (M6.1–M6.3, M6.4.1 complete) |
 | 7 | File & Software Project Intelligence | Planned |
 | 8 | Persistent Memory & Personalization | Planned |
 | 9 | Voice, Integrations & Automation | Planned |
@@ -88,7 +88,8 @@ Completed on `main` (M5.1, M5.2, M5.2.1, M5.3, and M5.4).
 - **M6.1 — Structured Tool Registry & Typed Contracts (Complete):** added `backend/app/tools/contracts.py` and `backend/app/tools/registry.py` with explicit `ToolRiskLevel` and `PermissionScope` enums, immutable `ToolDefinition` / `ToolMetadata` / `ValidatedToolCall` models, frozen `ToolRegistry`, strict JSON envelope and Pydantic validation (`extra="forbid"`, `strict=True`, depth/size bounds, sanitized errors), and `build_default_registry()` (empty, no execution path). No policy gateway, approval workflow, audit log, emergency stop, or tool execution is included yet.
 - **M6.2 — Deny-by-Default Policy Gateway (Complete):** added `backend/app/tools/policy.py` with immutable `PolicyRules`, `PolicyContext`, `PolicyDecision`, stable `PolicyReasonCode` values, and `PolicyGateway.evaluate()` enforcing identifier/registry/enabled/schema/scope/risk checks against trusted metadata only. Never accepts caller-supplied `ValidatedToolCall` objects and never executes tools.
 - **M6.3 — Exact-Action, Expiring, Single-Use Approvals (Complete):** added SQLite migration v3 (`tool_approvals` table + indexes), `backend/app/tools/approvals.py` (`ApprovalService`, SHA-256 exact-action binding, UTC expiration 5m default / 15m max, atomic `BEGIN IMMEDIATE` single-use consumption), authenticated approval lifecycle API endpoints (no `/consume` or `/execute`), and the desktop **Approvals** review view (`apps/desktop/src/ApprovalsView.tsx`). Approving or consuming an approval never executes a tool.
-- **Upcoming M6 stages:** M6.4 execution audit logs and emergency stop.
+- **M6.4.1 — Append-Only Safety Audit Trail (Complete):** added SQLite migration v4 (`tool_audit_events` table, indexes, and `UPDATE`/`DELETE` abort triggers), `backend/app/tools/audit.py` (deterministic SHA-256 hash chain + `verify_chain()`), atomic audit writes across all `ApprovalService` transitions, authenticated read-only `GET /api/audit/events`, and the desktop **Audit** view (`apps/desktop/src/AuditView.tsx`).
+- **Upcoming M6 stage:** M6.4.2 emergency stop.
 
 ### M5 — Hybrid AI Runtime & Resource Manager
 - Improve local/cloud provider routing, compatible base URLs, timeouts, model discovery, and error handling.

@@ -27,6 +27,7 @@ from app.core.database import (
     _open_connection,
     _resolve_db_path,
 )
+from app.tools.audit import AuditEventType, append_audit_event_in_tx
 from app.tools.contracts import (
     PermissionScope,
     ToolRiskLevel,
@@ -367,6 +368,19 @@ class ApprovalService:
                     expires_str,
                 ),
             )
+            append_audit_event_in_tx(
+                db,
+                event_type=AuditEventType.APPROVAL_REQUESTED,
+                occurred_at=created_str,
+                principal_id=context.principal_id,
+                session_id=context.session_id,
+                approval_id=approval_id,
+                tool_name=validated_call.name,
+                tool_version=validated_call.version,
+                risk_level=validated_call.risk_level,
+                required_scopes=validated_call.required_scopes,
+                action_digest=digest,
+            )
             row = db.execute(
                 "SELECT * FROM tool_approvals WHERE approval_id = ?",
                 (approval_id,),
@@ -383,18 +397,47 @@ class ApprovalService:
         return _row_to_record(row)
 
     def _expire_overdue_in_tx(self, db: sqlite3.Connection, now_str: str) -> int:
-        cursor = db.execute(
-            """UPDATE tool_approvals
-               SET status = ?
-               WHERE status IN (?, ?) AND expires_at <= ?""",
+        overdue_rows = db.execute(
+            """SELECT * FROM tool_approvals
+               WHERE status IN (?, ?) AND expires_at <= ?
+               ORDER BY created_at ASC, approval_id ASC""",
             (
-                ApprovalStatus.EXPIRED.value,
                 ApprovalStatus.PENDING.value,
                 ApprovalStatus.APPROVED.value,
                 now_str,
             ),
-        )
-        return cursor.rowcount
+        ).fetchall()
+        if not overdue_rows:
+            return 0
+        for row in overdue_rows:
+            cursor = db.execute(
+                """UPDATE tool_approvals
+                   SET status = ?
+                   WHERE approval_id = ? AND status IN (?, ?) AND expires_at <= ?""",
+                (
+                    ApprovalStatus.EXPIRED.value,
+                    str(row["approval_id"]),
+                    ApprovalStatus.PENDING.value,
+                    ApprovalStatus.APPROVED.value,
+                    now_str,
+                ),
+            )
+            if cursor.rowcount == 1:
+                rec = _row_to_record(row)
+                append_audit_event_in_tx(
+                    db,
+                    event_type=AuditEventType.APPROVAL_EXPIRED,
+                    occurred_at=now_str,
+                    principal_id=rec.principal_id,
+                    session_id=rec.session_id,
+                    approval_id=rec.approval_id,
+                    tool_name=rec.tool_name,
+                    tool_version=rec.tool_version,
+                    risk_level=rec.risk_level,
+                    required_scopes=rec.required_scopes,
+                    action_digest=rec.action_digest,
+                )
+        return len(overdue_rows)
 
     def expire_overdue_approvals(self, *, now: datetime | None = None) -> int:
         """Transition any overdue pending/approved records to ``expired``."""
@@ -530,6 +573,25 @@ class ApprovalService:
                 "SELECT * FROM tool_approvals WHERE approval_id = ?",
                 (approval_id,),
             ).fetchone()
+            assert updated is not None
+            updated_rec = _row_to_record(updated)
+            append_audit_event_in_tx(
+                db,
+                event_type=(
+                    AuditEventType.APPROVAL_APPROVED
+                    if target_status is ApprovalStatus.APPROVED
+                    else AuditEventType.APPROVAL_DENIED
+                ),
+                occurred_at=now_str,
+                principal_id=updated_rec.principal_id,
+                session_id=updated_rec.session_id,
+                approval_id=updated_rec.approval_id,
+                tool_name=updated_rec.tool_name,
+                tool_version=updated_rec.tool_version,
+                risk_level=updated_rec.risk_level,
+                required_scopes=updated_rec.required_scopes,
+                action_digest=updated_rec.action_digest,
+            )
             db.execute("COMMIT")
         except (ApprovalNotFoundError, ApprovalTransitionError):
             raise
@@ -540,8 +602,7 @@ class ApprovalService:
         finally:
             db.close()
 
-        assert updated is not None
-        return _row_to_record(updated)
+        return updated_rec
 
     def approve(self, approval_id: str, *, now: datetime | None = None) -> ApprovalRecord:
         """Transition a pending, unexpired approval to ``approved`` (no execution)."""
@@ -600,6 +661,21 @@ class ApprovalService:
                 "SELECT * FROM tool_approvals WHERE approval_id = ?",
                 (approval_id,),
             ).fetchone()
+            assert updated is not None
+            updated_rec = _row_to_record(updated)
+            append_audit_event_in_tx(
+                db,
+                event_type=AuditEventType.APPROVAL_REVOKED,
+                occurred_at=now_str,
+                principal_id=updated_rec.principal_id,
+                session_id=updated_rec.session_id,
+                approval_id=updated_rec.approval_id,
+                tool_name=updated_rec.tool_name,
+                tool_version=updated_rec.tool_version,
+                risk_level=updated_rec.risk_level,
+                required_scopes=updated_rec.required_scopes,
+                action_digest=updated_rec.action_digest,
+            )
             db.execute("COMMIT")
         except (ApprovalNotFoundError, ApprovalTransitionError):
             raise
@@ -610,8 +686,7 @@ class ApprovalService:
         finally:
             db.close()
 
-        assert updated is not None
-        return _row_to_record(updated)
+        return updated_rec
 
     def consume_approved_action(
         self,
@@ -709,6 +784,21 @@ class ApprovalService:
                 "SELECT * FROM tool_approvals WHERE approval_id = ?",
                 (approval_id,),
             ).fetchone()
+            assert updated is not None
+            updated_rec = _row_to_record(updated)
+            append_audit_event_in_tx(
+                db,
+                event_type=AuditEventType.APPROVAL_CONSUMED,
+                occurred_at=now_str,
+                principal_id=updated_rec.principal_id,
+                session_id=updated_rec.session_id,
+                approval_id=updated_rec.approval_id,
+                tool_name=updated_rec.tool_name,
+                tool_version=updated_rec.tool_version,
+                risk_level=updated_rec.risk_level,
+                required_scopes=updated_rec.required_scopes,
+                action_digest=updated_rec.action_digest,
+            )
             db.execute("COMMIT")
         except BaseException:
             if db.in_transaction:
@@ -717,10 +807,9 @@ class ApprovalService:
         finally:
             db.close()
 
-        assert updated is not None
         return ApprovalConsumeResult(
             ok=True,
             reason_code="consumed",
             message="Approval consumed (single-use only; no tool execution performed).",
-            approval=_row_to_record(updated),
+            approval=updated_rec,
         )

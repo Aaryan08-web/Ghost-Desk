@@ -254,7 +254,16 @@ GHOST's persistent approval lifecycle lives in `backend/app/tools/approvals.py`,
 - **Expiration & transitions:** UTC-aware timestamps only; default lifetime `5 min` (`300s`), maximum `15 min` (`900s`). Explicit transitions: `pending → approved`, `pending → denied`, `pending → expired`, `approved → expired`, `approved → consumed`, `pending → revoked`, `approved → revoked`.
 - **Atomic single-use consumption:** internal `consume_approved_action()` runs a SQLite `BEGIN IMMEDIATE` transaction with constant-time digest verification (`secrets.compare_digest`), principal/session matching, and conditional `UPDATE ... WHERE status='approved' AND expires_at > ?` so concurrent attempts yield at most one success.
 - **Desktop UI & API:** open **Approvals** in the left sidebar (`apps/desktop/src/ApprovalsView.tsx`) to review exact requested actions and record Approve/Deny decisions via authenticated endpoints (`GET /api/approvals`, `GET /api/approvals/{id}`, `POST /api/approvals/requests`, `POST /api/approvals/{id}/approve`, `POST /api/approvals/{id}/deny`). Client-supplied scopes, risk levels, principal/session IDs, and digests are rejected (`extra="forbid"`). No `/consume` or `/execute` endpoint exists.
-- **No execution in M6.3:** approving or consuming an approval **never executes a tool**. Audit logging and emergency stop belong to M6.4.
+- **No execution in M6.3:** approving or consuming an approval **never executes a tool**.
+
+## Append-Only Safety Audit Trail (M6.4.1)
+
+GHOST records approval lifecycle events in an append-only, hash-chained SQLite table (`tool_audit_events`, migration v4) managed by `backend/app/tools/audit.py`.
+
+- **Atomic writes:** `approval_requested`, `approval_approved`, `approval_denied`, `approval_expired`, `approval_revoked`, and `approval_consumed` are inserted inside the same SQLite `BEGIN IMMEDIATE` transaction as each approval state change. If audit insertion fails, the transition rolls back.
+- **Append-only & hash chain:** SQLite `BEFORE UPDATE` and `BEFORE DELETE` triggers reject row modifications. Each event stores a server-computed SHA-256 hash over canonical JSON including `prev_event_hash` (starting from the all-zero genesis hash). `AuditService.verify_chain()` detects altered rows, broken links, or sequence gaps. *Honest limitation:* a privileged local attacker with direct write access to the SQLite file could drop triggers, rewrite rows, and recompute the chain.
+- **Privacy & no execution:** audit events never store raw tool arguments, user prompts, conversation content, API tokens, or credentials. `approval_consumed` records consumption of the single-use approval token only — it does **not** prove or perform tool execution.
+- **Read-only access:** authenticated `GET /api/audit/events` supports bounded pagination (`limit`/`offset`), `event_type`, and `approval_id` filters, returning events plus live hash-chain verification status. Open **Audit** in the desktop sidebar (`apps/desktop/src/AuditView.tsx`) to inspect events. Emergency stop belongs to M6.4.2.
 
 ## Configure AI
 
