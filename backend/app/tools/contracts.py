@@ -168,7 +168,17 @@ class ToolDefinition(BaseModel):
 
 
 class ToolMetadata(BaseModel):
-    """Immutable, JSON-serializable view of a registered tool definition."""
+    """Immutable, JSON-serializable view of a registered tool definition.
+
+    The JSON Schema is stored internally as canonical JSON
+    (``canonical_input_schema_json``) so neither the outer model nor any nested
+    schema mapping/sequence can be mutated after creation.
+
+    - Use ``meta.input_schema`` for a recursively immutable read-only view
+      (``MappingProxyType`` / ``tuple``).
+    - Use ``meta.input_schema_copy()`` for a fresh JSON-compatible ``dict`` copy.
+    - Use ``meta.to_dict()`` for a fresh JSON-serializable metadata dictionary.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -177,8 +187,48 @@ class ToolMetadata(BaseModel):
     description: str
     risk_level: ToolRiskLevel
     required_scopes: tuple[PermissionScope, ...]
-    input_schema: dict[str, Any]
+    canonical_input_schema_json: str
     enabled: bool
+
+    @field_validator("canonical_input_schema_json")
+    @classmethod
+    def _validate_canonical_schema_json(cls, value: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError("canonical_input_schema_json must be a JSON object string.")
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("canonical_input_schema_json must be valid JSON.") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("canonical_input_schema_json must represent a JSON object.")
+        return json.dumps(
+            parsed,
+            sort_keys=True,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+
+    @property
+    def input_schema(self) -> MappingProxyType[str, Any]:
+        """Return a recursively immutable read-only view of the JSON schema."""
+        parsed = json.loads(self.canonical_input_schema_json)
+        return _freeze_json_value(parsed)
+
+    def input_schema_copy(self) -> dict[str, Any]:
+        """Return a fresh, independent JSON-compatible copy of the JSON schema."""
+        return json.loads(self.canonical_input_schema_json)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a fresh, JSON-serializable metadata dictionary."""
+        return {
+            "name": self.name,
+            "version": self.version,
+            "description": self.description,
+            "risk_level": self.risk_level.value,
+            "required_scopes": [scope.value for scope in self.required_scopes],
+            "input_schema": self.input_schema_copy(),
+            "enabled": self.enabled,
+        }
 
 
 def _freeze_json_value(value: Any) -> Any:

@@ -429,6 +429,81 @@ def test_custom_validator_message_cannot_leak_secret() -> None:
     )
 
 
+def test_custom_error_type_cannot_leak_secret() -> None:
+    import json
+    from pydantic_core import PydanticCustomError
+
+    class _CustomErrorTypeArgs(ToolArgumentModel):
+        token: str
+
+        @field_validator("token")
+        @classmethod
+        def _reject_with_custom_type(cls, value: str) -> str:
+            raise PydanticCustomError(
+                f"custom_secret_{value}",
+                f"Rejected custom secret: {value}",
+            )
+
+    tool_def = ToolDefinition(
+        name="auth.custom_type",
+        description="Custom error type redaction test.",
+        risk_level=ToolRiskLevel.READ_ONLY,
+        input_model=_CustomErrorTypeArgs,
+    )
+    registry = ToolRegistry.from_definitions([tool_def])
+    secret = "sk-custom-type-secret-54321"
+
+    with pytest.raises(ToolArgumentValidationError) as exc_info:
+        registry.validate_arguments("auth.custom_type", {"token": secret})
+
+    err = exc_info.value
+    assert secret not in str(err)
+    assert secret not in repr(err.errors)
+    assert secret not in json.dumps(err.errors)
+    assert err.errors == (
+        {
+            "type": "validation_error",
+            "loc": ["token"],
+            "msg": "Invalid argument value.",
+        },
+    )
+
+
+def test_tool_metadata_schema_is_deeply_immutable_and_independent() -> None:
+    import json
+
+    registry = ToolRegistry.from_definitions([_read_tool()])
+    meta = registry.get_metadata("workspace.read_file")
+    schema = meta.input_schema
+
+    # Top-level, nested dict, and nested list mutations must raise TypeError.
+    with pytest.raises(TypeError):
+        schema["properties"] = {}  # type: ignore[index]
+    with pytest.raises(TypeError):
+        schema["properties"]["path"]["type"] = "integer"
+    assert isinstance(schema["required"], tuple)
+    with pytest.raises(TypeError):
+        schema["required"][0] = "tampered"
+
+    # Mutating a defensive schema copy must not affect metadata or registry.
+    copied = meta.input_schema_copy()
+    copied["properties"]["path"]["type"] = "integer"
+    copied["required"].append("injected")
+    assert meta.input_schema["properties"]["path"]["type"] == "string"
+    assert meta.input_schema["required"] == ("path",)
+
+    # Fresh metadata lookup returns the original trusted schema.
+    fresh = registry.get_metadata("workspace.read_file")
+    assert fresh.input_schema["properties"]["path"]["type"] == "string"
+    assert fresh.canonical_input_schema_json == meta.canonical_input_schema_json
+
+    # to_dict() exports a JSON-serializable independent copy.
+    exported = meta.to_dict()
+    assert json.loads(json.dumps(exported)) == exported
+    exported["input_schema"]["properties"]["path"]["type"] = "boolean"
+    assert meta.input_schema["properties"]["path"]["type"] == "string"
+
+
 def test_chat_endpoint_does_not_invoke_tools() -> None:
     import os
 

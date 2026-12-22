@@ -8,6 +8,7 @@ and returns trusted metadata. It exposes NO tool execution path.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import json
 from types import MappingProxyType
 from typing import Any
 
@@ -52,21 +53,27 @@ _SAFE_VALIDATION_MESSAGES: dict[str, str] = {
 def _sanitize_validation_errors(exc: ValidationError) -> list[dict[str, Any]]:
     """Return safe validation error metadata without Pydantic messages or raw inputs.
 
-    Custom validators can embed submitted values inside ``err["msg"]``. Only
-    known error categories are mapped to static messages; ``msg``, ``input``,
-    ``ctx``, and ``url`` from Pydantic are never preserved.
+    Custom validators can embed submitted values inside ``err["msg"]`` or
+    ``err["type"]``. Only allowlisted error categories are preserved and mapped
+    to static messages; unknown/custom categories become ``"validation_error"``.
+    Pydantic ``msg``, ``input``, ``ctx``, and ``url`` are never preserved.
     """
     sanitized: list[dict[str, Any]] = []
     for err in exc.errors():
-        err_type = str(err.get("type", "validation_error"))
+        raw_type = err.get("type")
+        if isinstance(raw_type, str) and raw_type in _SAFE_VALIDATION_MESSAGES:
+            safe_type = raw_type
+            safe_msg = _SAFE_VALIDATION_MESSAGES[raw_type]
+        else:
+            safe_type = "validation_error"
+            safe_msg = "Invalid argument value."
         safe_loc = [
             item if isinstance(item, (str, int)) and not isinstance(item, bool) else "?"
             for item in err.get("loc", ())
         ]
-        safe_msg = _SAFE_VALIDATION_MESSAGES.get(err_type, "Invalid argument value.")
         sanitized.append(
             {
-                "type": err_type,
+                "type": safe_type,
                 "loc": safe_loc,
                 "msg": safe_msg,
             }
@@ -75,13 +82,19 @@ def _sanitize_validation_errors(exc: ValidationError) -> list[dict[str, Any]]:
 
 
 def _to_metadata(definition: ToolDefinition) -> ToolMetadata:
+    canonical_schema = json.dumps(
+        definition.input_model.model_json_schema(),
+        sort_keys=True,
+        allow_nan=False,
+        separators=(",", ":"),
+    )
     return ToolMetadata(
         name=definition.name,
         version=definition.version,
         description=definition.description,
         risk_level=definition.risk_level,
         required_scopes=tuple(sorted(definition.required_scopes, key=lambda s: s.value)),
-        input_schema=definition.input_model.model_json_schema(),
+        canonical_input_schema_json=canonical_schema,
         enabled=definition.enabled,
     )
 
