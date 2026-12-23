@@ -235,20 +235,6 @@ def _apply_tool_audit_events_table(db: sqlite3.Connection) -> None:
     )
 
 
-def _apply_staging_identity_v9(db: sqlite3.Connection) -> None:
-    """Add durable NTFS staging file identity columns to workspace_change_executions."""
-    existing_cols = {
-        str(row[1])
-        for row in db.execute("PRAGMA table_info(workspace_change_executions)").fetchall()
-    }
-    if "staging_vol_serial" not in existing_cols:
-        db.execute("ALTER TABLE workspace_change_executions ADD COLUMN staging_vol_serial INTEGER")
-    if "staging_file_index_high" not in existing_cols:
-        db.execute("ALTER TABLE workspace_change_executions ADD COLUMN staging_file_index_high INTEGER")
-    if "staging_file_index_low" not in existing_cols:
-        db.execute("ALTER TABLE workspace_change_executions ADD COLUMN staging_file_index_low INTEGER")
-
-
 def _apply_emergency_stop_and_audit_v5(db: sqlite3.Connection) -> None:
     """Migration 5: add singleton emergency-stop state and extend audit event types."""
     db.execute(
@@ -357,20 +343,6 @@ def _apply_emergency_stop_and_audit_v5(db: sqlite3.Connection) -> None:
             SELECT RAISE(ABORT, 'tool_audit_events is append-only');
         END"""
     )
-
-
-def _apply_staging_identity_v9(db: sqlite3.Connection) -> None:
-    """Add durable NTFS staging file identity columns to workspace_change_executions."""
-    existing_cols = {
-        str(row[1])
-        for row in db.execute("PRAGMA table_info(workspace_change_executions)").fetchall()
-    }
-    if "staging_vol_serial" not in existing_cols:
-        db.execute("ALTER TABLE workspace_change_executions ADD COLUMN staging_vol_serial INTEGER")
-    if "staging_file_index_high" not in existing_cols:
-        db.execute("ALTER TABLE workspace_change_executions ADD COLUMN staging_file_index_high INTEGER")
-    if "staging_file_index_low" not in existing_cols:
-        db.execute("ALTER TABLE workspace_change_executions ADD COLUMN staging_file_index_low INTEGER")
 
 
 def _apply_workspaces_table(db: sqlite3.Connection) -> None:
@@ -567,6 +539,22 @@ def _apply_staging_identity_v9(db: sqlite3.Connection) -> None:
         db.execute("ALTER TABLE workspace_change_executions ADD COLUMN staging_file_index_low INTEGER")
 
 
+def _apply_backup_identity_v10(db: sqlite3.Connection) -> None:
+    """Add durable backup filename and original target NTFS identity columns."""
+    existing_cols = {
+        str(row[1])
+        for row in db.execute("PRAGMA table_info(workspace_change_executions)").fetchall()
+    }
+    if "backup_name" not in existing_cols:
+        db.execute("ALTER TABLE workspace_change_executions ADD COLUMN backup_name TEXT")
+    if "target_vol_serial" not in existing_cols:
+        db.execute("ALTER TABLE workspace_change_executions ADD COLUMN target_vol_serial INTEGER")
+    if "target_file_index_high" not in existing_cols:
+        db.execute("ALTER TABLE workspace_change_executions ADD COLUMN target_file_index_high INTEGER")
+    if "target_file_index_low" not in existing_cols:
+        db.execute("ALTER TABLE workspace_change_executions ADD COLUMN target_file_index_low INTEGER")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         version=1,
@@ -612,6 +600,11 @@ MIGRATIONS: tuple[Migration, ...] = (
         version=9,
         name="add_durable_staging_identity_columns",
         apply=_apply_staging_identity_v9,
+    ),
+    Migration(
+        version=10,
+        name="add_durable_backup_and_target_identity_columns",
+        apply=_apply_backup_identity_v10,
     ),
 )
 

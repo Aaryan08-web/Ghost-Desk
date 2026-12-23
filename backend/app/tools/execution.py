@@ -117,6 +117,9 @@ ExecutionState = Literal[
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 _GENERIC_READ = 0x80000000
 _DELETE = 0x00010000
+_READ_CONTROL = 0x00020000
+_WRITE_DAC = 0x00040000
+_FILE_WRITE_ATTRIBUTES = 0x0100
 _FILE_LIST_DIRECTORY = 0x0001
 _FILE_READ_ATTRIBUTES = 0x0080
 _FILE_SHARE_READ = 0x00000001
@@ -126,8 +129,22 @@ _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 _FILE_ATTRIBUTE_DIRECTORY = 0x00000010
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+_FILE_ATTRIBUTE_HIDDEN = 0x00000002
+_FILE_ATTRIBUTE_SYSTEM = 0x00000004
+_FILE_ATTRIBUTE_ARCHIVE = 0x00000020
+_FILE_ATTRIBUTE_NOT_CONTENT_INDEXED = 0x00002000
+_PRESERVED_ATTR_MASK = (
+    _FILE_ATTRIBUTE_HIDDEN
+    | _FILE_ATTRIBUTE_SYSTEM
+    | _FILE_ATTRIBUTE_ARCHIVE
+    | _FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
+)
+_FILE_BASIC_INFO_CLASS = 0
 _FILE_RENAME_INFO_CLASS = 3
 _FILE_DISPOSITION_INFO_CLASS = 4
+_SE_FILE_OBJECT = 1
+_DACL_SECURITY_INFORMATION = 0x00000004
+_FIND_STREAM_INFO_STANDARD = 0
 
 
 class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
@@ -147,6 +164,23 @@ class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
 
 class _FILE_DISPOSITION_INFO(ctypes.Structure):
     _fields_ = [("DeleteFile", ctypes.c_ubyte)]
+
+
+class _FILE_BASIC_INFO(ctypes.Structure):
+    _fields_ = [
+        ("CreationTime", ctypes.c_longlong),
+        ("LastAccessTime", ctypes.c_longlong),
+        ("LastWriteTime", ctypes.c_longlong),
+        ("ChangeTime", ctypes.c_longlong),
+        ("FileAttributes", wintypes.DWORD),
+    ]
+
+
+class _WIN32_FIND_STREAM_DATA(ctypes.Structure):
+    _fields_ = [
+        ("StreamSize", ctypes.c_longlong),
+        ("cStreamName", wintypes.WCHAR * 296),
+    ]
 
 
 FileIdentity = tuple[int, int, int]  # (volume_serial, file_index_high, file_index_low)
@@ -189,6 +223,10 @@ class ExecutionRecord(BaseModel):
     staging_vol_serial: int | None = None
     staging_file_index_high: int | None = None
     staging_file_index_low: int | None = None
+    backup_name: str | None = None
+    target_vol_serial: int | None = None
+    target_file_index_high: int | None = None
+    target_file_index_low: int | None = None
     state: ExecutionState
     reason_code: str | None = None
     created_at: str
@@ -207,6 +245,20 @@ class ExecutionRecord(BaseModel):
                 int(self.staging_vol_serial),
                 int(self.staging_file_index_high),
                 int(self.staging_file_index_low),
+            )
+        return None
+
+    @property
+    def target_identity(self) -> FileIdentity | None:
+        if (
+            self.target_vol_serial is not None
+            and self.target_file_index_high is not None
+            and self.target_file_index_low is not None
+        ):
+            return (
+                int(self.target_vol_serial),
+                int(self.target_file_index_high),
+                int(self.target_file_index_low),
             )
         return None
 
@@ -267,6 +319,55 @@ def _is_valid_staging_name_for_execution(name: str | None, execution_id: str) ->
     except ValueError:
         return False
     return secrets.compare_digest(name, expected)
+
+
+def _is_valid_backup_name_for_execution(name: str | None, execution_id: str) -> bool:
+    if not isinstance(name, str) or "/" in name or "\\" in name or ":" in name:
+        return False
+    try:
+        expected = _make_backup_name(execution_id)
+    except ValueError:
+        return False
+    return secrets.compare_digest(name, expected)
+
+
+def _file_has_alternate_data_streams(path: Path) -> bool:
+    """Return True if ``path`` has any NTFS stream other than unnamed ``::$DATA``."""
+    if os.name != "nt":
+        return False
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.FindFirstStreamW.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.c_int,
+        ctypes.POINTER(_WIN32_FIND_STREAM_DATA),
+        wintypes.DWORD,
+    ]
+    k32.FindFirstStreamW.restype = ctypes.c_void_p
+    k32.FindNextStreamW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_WIN32_FIND_STREAM_DATA),
+    ]
+    k32.FindNextStreamW.restype = wintypes.BOOL
+    k32.FindClose.argtypes = [ctypes.c_void_p]
+    k32.FindClose.restype = wintypes.BOOL
+    invalid = ctypes.c_void_p(-1).value
+    data = _WIN32_FIND_STREAM_DATA()
+    h = k32.FindFirstStreamW(str(path), _FIND_STREAM_INFO_STANDARD, ctypes.byref(data), 0)
+    if h in (None, 0, invalid):
+        err = ctypes.get_last_error()
+        if err == 38:  # ERROR_HANDLE_EOF (no streams)
+            return False
+        raise WorkspacePathError(f"Could not inspect NTFS streams (error {err}).")
+    try:
+        while True:
+            name = str(data.cStreamName)
+            if name and name.lower() != "::$data":
+                return True
+            if not k32.FindNextStreamW(h, ctypes.byref(data)):
+                break
+        return False
+    finally:
+        k32.FindClose(h)
 
 
 def _require_windows_platform() -> None:
@@ -437,13 +538,14 @@ class _Win32ExclusiveFileHandle:
         self._max_bytes = max_bytes
         self._handle: int | None = None
         self.identity: FileIdentity | None = None
+        self.attributes: int = 0
         self.sha256: str = ""
         self.size_bytes: int = 0
 
     def __enter__(self) -> "_Win32ExclusiveFileHandle":
         handle = self._k32.CreateFileW(
             str(self._path),
-            _GENERIC_READ | _DELETE,
+            _GENERIC_READ | _DELETE | _READ_CONTROL | _WRITE_DAC | _FILE_WRITE_ATTRIBUTES,
             0,  # EXCLUSIVE: blocks read, write, delete, and rename!
             None,
             _OPEN_EXISTING,
@@ -466,6 +568,7 @@ class _Win32ExclusiveFileHandle:
                 raise WorkspacePathError("File is a symbolic link or reparse point.")
             if attrs & _FILE_ATTRIBUTE_DIRECTORY:
                 raise WorkspacePathError("Path is a directory, not a regular file.")
+            self.attributes = int(attrs)
             self.identity = (
                 int(info.dwVolumeSerialNumber),
                 int(info.nFileIndexHigh),
@@ -478,6 +581,79 @@ class _Win32ExclusiveFileHandle:
             self.close()
             raise
         return self
+
+    def copy_metadata_from(self, source: "_Win32ExclusiveFileHandle") -> None:
+        """Copy NTFS DACL and preserved basic file attributes from ``source`` handle."""
+        if self._handle is None or source._handle is None:
+            raise ExecutionError("handle_closed", "File handle is closed.")
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)
+        adv.GetSecurityInfo.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        adv.GetSecurityInfo.restype = wintypes.DWORD
+        adv.SetSecurityInfo.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        adv.SetSecurityInfo.restype = wintypes.DWORD
+        self._k32.LocalFree.argtypes = [ctypes.c_void_p]
+        self._k32.LocalFree.restype = ctypes.c_void_p
+
+        dacl = ctypes.c_void_p()
+        sd = ctypes.c_void_p()
+        rc = adv.GetSecurityInfo(
+            source._handle,
+            _SE_FILE_OBJECT,
+            _DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            ctypes.byref(dacl),
+            None,
+            ctypes.byref(sd),
+        )
+        if rc != 0:
+            raise ExecutionError("metadata_read_failed", f"Could not read source DACL (error {rc}).")
+        try:
+            rc2 = adv.SetSecurityInfo(
+                self._handle,
+                _SE_FILE_OBJECT,
+                _DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                dacl,
+                None,
+            )
+            if rc2 != 0:
+                raise ExecutionError("metadata_write_failed", f"Could not preserve target DACL (error {rc2}).")
+        finally:
+            if sd.value:
+                self._k32.LocalFree(sd)
+
+        preserved = source.attributes & _PRESERVED_ATTR_MASK
+        if preserved:
+            binfo = _FILE_BASIC_INFO()
+            binfo.FileAttributes = preserved
+            ok = self._k32.SetFileInformationByHandle(
+                self._handle,
+                _FILE_BASIC_INFO_CLASS,
+                ctypes.byref(binfo),
+                ctypes.sizeof(binfo),
+            )
+            if not ok:
+                err = ctypes.get_last_error()
+                raise ExecutionError("metadata_attrs_failed", f"Could not preserve file attributes (error {err}).")
 
     def rename_to(self, dest_path: Path, *, replace_if_exists: bool = False) -> None:
         if self._handle is None:
@@ -602,11 +778,47 @@ def _write_staging_file(
         return handle.identity
 
 
+def _safe_remove_verified_backup(
+    parent_dir: Path,
+    backup_name: str | None,
+    execution_id: str,
+    expected_base_sha256: str | None,
+    expected_target_identity: FileIdentity | None,
+    *,
+    allow_missing: bool = True,
+) -> bool:
+    """Handle-bound deletion of a positively verified backup file."""
+    if not _is_valid_backup_name_for_execution(backup_name, execution_id):
+        return False
+    assert backup_name is not None
+    backup_path = parent_dir / backup_name
+    if not os.path.lexists(backup_path):
+        return allow_missing
+    if expected_target_identity is None or os.name != "nt":
+        return False
+    try:
+        with _Win32ExclusiveFileHandle(backup_path, MAX_SINGLE_FILE_BYTES) as handle:
+            if handle.identity != expected_target_identity:
+                return False
+            if expected_base_sha256 is not None and not secrets.compare_digest(
+                handle.sha256, expected_base_sha256
+            ):
+                return False
+            handle.mark_delete_on_close()
+        return True
+    except (OSError, WorkspaceError, ExecutionError, ProposalValidationError):
+        return False
+
+
 def _row_to_execution(row: sqlite3.Row) -> ExecutionRecord:
     keys = row.keys()
     vol = int(row["staging_vol_serial"]) if "staging_vol_serial" in keys and row["staging_vol_serial"] is not None else None
     idx_hi = int(row["staging_file_index_high"]) if "staging_file_index_high" in keys and row["staging_file_index_high"] is not None else None
     idx_lo = int(row["staging_file_index_low"]) if "staging_file_index_low" in keys and row["staging_file_index_low"] is not None else None
+    bname = str(row["backup_name"]) if "backup_name" in keys and row["backup_name"] is not None else None
+    tvol = int(row["target_vol_serial"]) if "target_vol_serial" in keys and row["target_vol_serial"] is not None else None
+    tidx_hi = int(row["target_file_index_high"]) if "target_file_index_high" in keys and row["target_file_index_high"] is not None else None
+    tidx_lo = int(row["target_file_index_low"]) if "target_file_index_low" in keys and row["target_file_index_low"] is not None else None
     return ExecutionRecord(
         execution_id=str(row["execution_id"]),
         approval_id=str(row["approval_id"]),
@@ -624,6 +836,10 @@ def _row_to_execution(row: sqlite3.Row) -> ExecutionRecord:
         staging_vol_serial=vol,
         staging_file_index_high=idx_hi,
         staging_file_index_low=idx_lo,
+        backup_name=bname,
+        target_vol_serial=tvol,
+        target_file_index_high=tidx_hi,
+        target_file_index_low=tidx_lo,
         state=str(row["state"]),  # type: ignore[arg-type]
         reason_code=str(row["reason_code"]) if row["reason_code"] is not None else None,
         created_at=str(row["created_at"]),
@@ -707,7 +923,9 @@ class WorkspaceExecutionService:
                     """UPDATE workspace_change_executions
                        SET state = ?, reason_code = ?, staging_name = NULL,
                            staging_vol_serial = NULL, staging_file_index_high = NULL,
-                           staging_file_index_low = NULL, updated_at = ?, completed_at = ?
+                           staging_file_index_low = NULL, backup_name = NULL,
+                           target_vol_serial = NULL, target_file_index_high = NULL,
+                           target_file_index_low = NULL, updated_at = ?, completed_at = ?
                        WHERE execution_id = ?""",
                     (state, reason_code, now_str, now_str, execution_id),
                 )
@@ -1155,27 +1373,68 @@ class WorkspaceExecutionService:
                         )
 
                     if operation == "modify":
+                        # Check for alternate data streams before touching target (fail closed).
+                        if _file_has_alternate_data_streams(final_target):
+                            raise ExecutionError(
+                                "target_has_ads",
+                                "Target file has alternate data streams; refusing to replace without ADS preservation.",
+                            )
                         # Exclusively lock target file (dwShareMode=0: NO read/write/delete/rename!).
                         with _Win32ExclusiveFileHandle(final_target, MAX_SINGLE_FILE_BYTES) as target_handle:
                             if not base_sha256 or not secrets.compare_digest(
                                 target_handle.sha256, base_sha256
                             ):
                                 raise ProposalStaleError("Target file changed since approval.")
+                            if target_handle.identity is None:
+                                raise ExecutionError(
+                                    "target_identity_unavailable",
+                                    "Could not determine target file NTFS identity.",
+                                )
+                            # Preserve NTFS DACL and basic file attributes onto the exclusive staging handle.
+                            stage_handle.copy_metadata_from(target_handle)
+
+                            # Durably persist backup_name & original target NTFS identity BEFORE first rename!
+                            backup_name = _make_backup_name(execution_id)
+                            db.execute(
+                                """UPDATE workspace_change_executions
+                                   SET backup_name = ?,
+                                       target_vol_serial = ?,
+                                       target_file_index_high = ?,
+                                       target_file_index_low = ?,
+                                       updated_at = ?
+                                   WHERE execution_id = ? AND state = 'staged'""",
+                                (
+                                    backup_name,
+                                    target_handle.identity[0],
+                                    target_handle.identity[1],
+                                    target_handle.identity[2],
+                                    _format_utc(_utc_now()),
+                                    execution_id,
+                                ),
+                            )
+                            db.execute("COMMIT")
+                            db.execute("BEGIN IMMEDIATE")
 
                             phase = "applying"
-                            # Move verified target handle out to execution-bound backup (no overwrite).
+                            # NOTE: Two-rename exclusive-handle swap is crash-consistent (NOT a single
+                            # indivisible kernel rename): a brief window exists where target_path is
+                            # absent while both handles are locked with dwShareMode=0 and parent dirs
+                            # omit FILE_SHARE_DELETE.
                             target_handle.rename_to(backup_path, replace_if_exists=False)
                             try:
-                                # Move verified staging handle to target (atomic no-overwrite).
                                 stage_handle.rename_to(final_target, replace_if_exists=False)
                             except BaseException:
-                                # Roll back target handle if staging move did not succeed.
-                                target_handle.rename_to(final_target, replace_if_exists=False)
+                                try:
+                                    target_handle.rename_to(final_target, replace_if_exists=False)
+                                except BaseException:
+                                    # Rollback collision! Preserve BOTH backup & staging identities
+                                    # in the durable journal so recovery marks recovery_required.
+                                    phase = "post_apply"
+                                    raise
                                 phase = "pre_apply"
                                 raise
                             phase = "post_apply"
 
-                            # Verify final content directly from the still-exclusive staging handle.
                             if not secrets.compare_digest(
                                 stage_handle.reverify_sha256(), computed_proposed_hash
                             ):
@@ -1209,6 +1468,10 @@ class WorkspaceExecutionService:
                        staging_vol_serial = NULL,
                        staging_file_index_high = NULL,
                        staging_file_index_low = NULL,
+                       backup_name = NULL,
+                       target_vol_serial = NULL,
+                       target_file_index_high = NULL,
+                       target_file_index_low = NULL,
                        reason_code = NULL,
                        updated_at = ?,
                        completed_at = ?
@@ -1387,7 +1650,7 @@ class WorkspaceExecutionService:
                     root_path,
                     rec.relative_path,
                     allow_root=False,
-                    allow_missing_leaf=(rec.operation == "create"),
+                    allow_missing_leaf=True,
                 )
             except WorkspacePathError:
                 recovered.append(
@@ -1439,6 +1702,35 @@ class WorkspaceExecutionService:
                     continue
 
                 if secrets.compare_digest(current_hash, rec.proposed_sha256):
+                    # Case C: Staged file installed; verify backup (if present) and staging cleanup.
+                    backup_ok = _safe_remove_verified_backup(
+                        parent_dir,
+                        rec.backup_name,
+                        rec.execution_id,
+                        rec.base_sha256,
+                        rec.target_identity,
+                    ) if rec.backup_name is not None else not os.path.lexists(
+                        parent_dir / _make_backup_name(rec.execution_id)
+                    ) if _EXECUTION_ID_RE.match(rec.execution_id) else False
+                    if not backup_ok:
+                        recovered.append(
+                            self._record_terminal_state(
+                                rec.execution_id,
+                                state="recovery_required",
+                                reason_code="backup_unverified_preserved",
+                                event_type=AuditEventType.WORKSPACE_CHANGE_FAILED,
+                                principal_id="system_recovery",
+                                session_id="startup",
+                                approval_id=rec.approval_id,
+                                tool_name=rec.tool_name,
+                                tool_version=rec.tool_version,
+                                action_digest=rec.action_digest,
+                                now_str=now_str,
+                                clear_staging=False,
+                            )
+                        )
+                        continue
+
                     cleaned = _safe_remove_verified_staging(
                         parent_dir,
                         rec.staging_name,
@@ -1469,6 +1761,29 @@ class WorkspaceExecutionService:
                 elif rec.operation == "modify" and rec.base_sha256 and secrets.compare_digest(
                     current_hash, rec.base_sha256
                 ):
+                    # Case A: Original target intact; refuse to delete unexpected backup.
+                    expected_bname = _make_backup_name(rec.execution_id) if _EXECUTION_ID_RE.match(rec.execution_id) else None
+                    if (rec.backup_name and os.path.lexists(parent_dir / rec.backup_name)) or (
+                        expected_bname and os.path.lexists(parent_dir / expected_bname)
+                    ):
+                        recovered.append(
+                            self._record_terminal_state(
+                                rec.execution_id,
+                                state="recovery_required",
+                                reason_code="unexpected_backup_artifact",
+                                event_type=AuditEventType.WORKSPACE_CHANGE_FAILED,
+                                principal_id="system_recovery",
+                                session_id="startup",
+                                approval_id=rec.approval_id,
+                                tool_name=rec.tool_name,
+                                tool_version=rec.tool_version,
+                                action_digest=rec.action_digest,
+                                now_str=now_str,
+                                clear_staging=False,
+                            )
+                        )
+                        continue
+
                     cleaned = _safe_remove_verified_staging(
                         parent_dir,
                         rec.staging_name,
@@ -1497,6 +1812,7 @@ class WorkspaceExecutionService:
                         )
                     )
                 else:
+                    # Case D: Unexpected target content; preserve everything.
                     recovered.append(
                         self._record_terminal_state(
                             rec.execution_id,
@@ -1543,21 +1859,71 @@ class WorkspaceExecutionService:
                         )
                     )
                 else:
-                    recovered.append(
-                        self._record_terminal_state(
+                    # Case B: Modify target missing — restore verified backup if identity & hash match!
+                    restored = False
+                    if (
+                        os.name == "nt"
+                        and _is_valid_backup_name_for_execution(rec.backup_name, rec.execution_id)
+                        and rec.target_identity is not None
+                        and rec.base_sha256 is not None
+                    ):
+                        assert rec.backup_name is not None
+                        backup_path = parent_dir / rec.backup_name
+                        if os.path.lexists(backup_path):
+                            try:
+                                with _Win32ExclusiveFileHandle(backup_path, MAX_SINGLE_FILE_BYTES) as bh:
+                                    if bh.identity == rec.target_identity and secrets.compare_digest(
+                                        bh.sha256, rec.base_sha256
+                                    ):
+                                        bh.rename_to(target_path, replace_if_exists=False)
+                                        restored = True
+                            except (OSError, WorkspaceError, ExecutionError, ProposalValidationError):
+                                restored = False
+
+                    if restored:
+                        cleaned = _safe_remove_verified_staging(
+                            parent_dir,
+                            rec.staging_name,
                             rec.execution_id,
-                            state="conflict",
-                            reason_code="modify_target_missing",
-                            event_type=AuditEventType.WORKSPACE_CHANGE_FAILED,
-                            principal_id="system_recovery",
-                            session_id="startup",
-                            approval_id=rec.approval_id,
-                            tool_name=rec.tool_name,
-                            tool_version=rec.tool_version,
-                            action_digest=rec.action_digest,
-                            now_str=now_str,
-                            clear_staging=False,
+                            rec.proposed_sha256,
+                            rec.staging_identity,
                         )
-                    )
+                        recovered.append(
+                            self._record_terminal_state(
+                                rec.execution_id,
+                                state="interrupted" if cleaned else "recovery_required",
+                                reason_code="restored_from_backup" if cleaned else "staging_unverified_preserved",
+                                event_type=(
+                                    AuditEventType.WORKSPACE_CHANGE_INTERRUPTED
+                                    if cleaned
+                                    else AuditEventType.WORKSPACE_CHANGE_FAILED
+                                ),
+                                principal_id="system_recovery",
+                                session_id="startup",
+                                approval_id=rec.approval_id,
+                                tool_name=rec.tool_name,
+                                tool_version=rec.tool_version,
+                                action_digest=rec.action_digest,
+                                now_str=now_str,
+                                clear_staging=cleaned,
+                            )
+                        )
+                    else:
+                        recovered.append(
+                            self._record_terminal_state(
+                                rec.execution_id,
+                                state="conflict",
+                                reason_code="modify_target_missing",
+                                event_type=AuditEventType.WORKSPACE_CHANGE_FAILED,
+                                principal_id="system_recovery",
+                                session_id="startup",
+                                approval_id=rec.approval_id,
+                                tool_name=rec.tool_name,
+                                tool_version=rec.tool_version,
+                                action_digest=rec.action_digest,
+                                now_str=now_str,
+                                clear_staging=False,
+                            )
+                        )
 
         return tuple(recovered)
