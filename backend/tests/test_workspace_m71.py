@@ -50,7 +50,7 @@ def test_migration_v6_preserves_existing_data(tmp_path: Path) -> None:
 
     initialize_database(db_path)
     with connect(db_path) as db:
-        assert get_schema_version(db) == 6
+        assert get_schema_version(db) == MIGRATIONS[-1].version
         assert db.execute("SELECT title FROM conversations WHERE id='c1'").fetchone()[0] == "Keep chat"
         assert db.execute("SELECT content FROM messages WHERE conversation_id='c1'").fetchone()[0] == "hello"
         tables = {

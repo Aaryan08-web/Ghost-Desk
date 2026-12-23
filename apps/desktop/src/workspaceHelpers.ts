@@ -37,3 +37,27 @@ export function formatExclusionLabel(reason: string | null): string | null {
       return null
   }
 }
+
+export function diffLineKind(line: string): 'add' | 'del' | 'hunk' | 'meta' | 'ctx' {
+  if (line.startsWith('+++') || line.startsWith('---')) return 'meta'
+  if (line.startsWith('@@')) return 'hunk'
+  if (line.startsWith('+')) return 'add'
+  if (line.startsWith('-')) return 'del'
+  return 'ctx'
+}
+
+export function formatProposalStatusLabel(status: string, stale: boolean): string {
+  if (stale && status !== 'rejected') return 'Stale'
+  switch (status) {
+    case 'ready':
+      return 'Ready for review'
+    case 'accepted':
+      return 'Accepted (plan only)'
+    case 'rejected':
+      return 'Rejected'
+    case 'stale':
+      return 'Stale'
+    default:
+      return status
+  }
+}

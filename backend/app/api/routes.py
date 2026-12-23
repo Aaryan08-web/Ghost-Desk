@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import AsyncIterator
 import inspect
 import json
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, status
@@ -69,6 +70,12 @@ from app.tools import (
     MAX_APPROVAL_TTL_SECONDS,
     PolicyContext,
     PolicyRules,
+    ProposalCloudConfirmationRequiredError,
+    ProposalNotFoundError,
+    ProposalService,
+    ProposalStaleError,
+    ProposalStateError,
+    ProposalValidationError,
     WorkspaceDisabledError,
     WorkspaceDuplicateError,
     WorkspaceNotFoundError,
@@ -1169,3 +1176,96 @@ async def preview_workspace_file(workspace_id: str, path: str):
             detail={"reason_code": exc.reason_code, "message": str(exc)},
         ) from exc
     return preview.to_public_dict()
+
+
+class GenerateProposalRequest(BaseModel):
+    """Strict request body for generating a proposal-only change plan."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    objective: str = Field(min_length=1, max_length=2000)
+    files: list[str] = Field(min_length=1, max_length=8)
+    provider: Literal["local", "cloud"] | None = None
+    cloud_confirmed: bool = False
+
+
+def get_proposal_service() -> ProposalService:
+    return ProposalService()
+
+
+@router.get("/workspaces/proposals")
+async def list_workspace_proposals(workspace_id: str | None = None):
+    service = get_proposal_service()
+    return [p.to_public_dict() for p in service.list_proposals(workspace_id=workspace_id)]
+
+
+@router.get("/workspaces/proposals/{proposal_id}")
+async def get_workspace_proposal(proposal_id: str):
+    service = get_proposal_service()
+    try:
+        record = service.get_proposal(proposal_id)
+    except ProposalNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Proposal not found.") from exc
+    return record.to_public_dict()
+
+
+@router.post("/workspaces/{workspace_id}/proposals", status_code=status.HTTP_201_CREATED)
+async def create_workspace_proposal(workspace_id: str, request: GenerateProposalRequest):
+    service = get_proposal_service()
+    effective = load_effective_settings()
+    try:
+        record = await service.generate_proposal(
+            workspace_id=workspace_id,
+            objective=request.objective,
+            selected_files=request.files,
+            settings=effective,
+            provider=request.provider,
+            cloud_confirmed=request.cloud_confirmed,
+        )
+    except ProposalCloudConfirmationRequiredError as exc:
+        raise HTTPException(status_code=409, detail={"reason_code": "cloud_confirmation_required", "message": str(exc)}) from exc
+    except WorkspaceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Workspace not found.") from exc
+    except WorkspaceDisabledError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (WorkspacePathError, ProposalValidationError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except WorkspacePreviewError as exc:
+        raise HTTPException(
+            status_code=415 if exc.reason_code in ("binary_file", "unsupported_type", "invalid_encoding") else 403,
+            detail={"reason_code": exc.reason_code, "message": str(exc)},
+        ) from exc
+    except ProviderError as exc:
+        raise HTTPException(status_code=503, detail={"reason_code": exc.category, "message": str(exc)}) from exc
+    return record.to_public_dict()
+
+
+@router.post("/workspaces/proposals/{proposal_id}/accept")
+async def accept_workspace_proposal(proposal_id: str):
+    service = get_proposal_service()
+    try:
+        record = service.accept_proposal(proposal_id)
+    except ProposalNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Proposal not found.") from exc
+    except (ProposalStaleError, ProposalStateError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return record.to_public_dict()
+
+
+@router.post("/workspaces/proposals/{proposal_id}/reject")
+async def reject_workspace_proposal(proposal_id: str):
+    service = get_proposal_service()
+    try:
+        record = service.reject_proposal(proposal_id)
+    except ProposalNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Proposal not found.") from exc
+    return record.to_public_dict()
+
+
+@router.delete("/workspaces/proposals/{proposal_id}")
+async def discard_workspace_proposal(proposal_id: str):
+    service = get_proposal_service()
+    deleted = service.discard_proposal(proposal_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Proposal not found.")
+    return {"discarded": True, "proposal_id": proposal_id}

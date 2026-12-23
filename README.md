@@ -283,6 +283,15 @@ GHOST's read-only workspace allowlist and inspection service lives in `backend/a
 - **Conservative limits & exclusions:** max `200` entries per listing, max relative depth `12`, max preview file size `512 KiB`, max UTF-8 preview read `32 KiB`. Binary files and invalid UTF-8 are rejected cleanly. Sensitive files (`.env`, `.env.*` except templates like `.env.example`, private keys, credential stores, SQLite DBs) are excluded from previews. *Limitation:* the exclusion list is conservative and heuristic — it cannot guarantee detecting every secret placed inside an arbitrary text file.
 - **Untrusted content & read-only:** file previews are treated strictly as untrusted data, never executed, and never sent automatically to an LLM. No file editing, diffing, terminal, or execution capability exists in M7.1.
 
+## Structured Change Plans & Proposed Diffs (M7.2)
+
+GHOST's proposal-only change planning service lives in `backend/app/tools/proposals.py`, backed by SQLite migration v7 (`workspace_proposals` table).
+
+- **Explicit user selection & bounds:** users check individual previewable files inside an enabled workspace (max `8` files, `128 KiB` per file, `256 KiB` aggregate). Sensitive, binary, invalid-UTF-8, unsupported, and reparse-point files are rejected by reusing M7.1/M7.1.1 validation.
+- **Provider privacy & no fallback:** local proposals go through Ollama; cloud proposals require explicit user confirmation (`cloud_confirmed: true`) before any source file is read or sent. Provider failures are surfaced honestly with zero silent fallback.
+- **In-process diffs & strict schema:** models must return strict JSON matching `ModelPlanOutput` (`extra="forbid"`). Unified diffs are generated purely in-process via Python `difflib` (no shell or Git commands). `modify` may target only user-selected files; `create` rejects existing and sensitive paths.
+- **Stale protection & retention:** every proposal records base SHA-256 hashes of all selected source files. Reading/accepting revalidates hashes and marks modified/missing files `Stale`. Proposals persist locally until **Discard** deletes the stored row. **Accept Plan** records review acceptance only — M7.2 **never writes, creates, modifies, or deletes workspace files**.
+
 ## Configure AI
 
 Copy `backend/.env.example` to `backend/.env` (created automatically by `scripts/install.ps1`) and adjust as needed:

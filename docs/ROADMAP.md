@@ -12,7 +12,7 @@ This plan is the execution checklist for the repository README. Milestones are s
 | 4 | Complete Desktop Chat Experience | Complete |
 | 5 | Hybrid AI Runtime & Resource Manager | Complete |
 | 6 | Safety Core, Permissions & Audit | Complete |
-| 7 | File & Software Project Intelligence | In Progress (M7.1 complete) |
+| 7 | File & Software Project Intelligence | In Progress (M7.1–M7.2 complete) |
 | 8 | Persistent Memory & Personalization | Planned |
 | 9 | Voice, Integrations & Automation | Planned |
 | 10 | Release, Installer & Quality | Planned |
@@ -102,7 +102,8 @@ Completed on `main` (M6.1, M6.1.1, M6.1.2, M6.2, M6.2.1, M6.3, M6.3.1, M6.4.1, M
 ## In progress: M7 — File & Software Project Intelligence
 
 - **M7.1 — Secure Workspace & Read-Only File Intelligence (Complete):** added SQLite migration v6 (`workspaces` allowlist table with Windows case-insensitive uniqueness), `backend/app/tools/workspace.py` (strict containment, symlink/junction/reparse-point blocking, entry/depth/size/UTF-8 limits, sensitive-file exclusions), authenticated read-only workspace API routes, native Windows directory-picker Tauri command (`pick_workspace_directory`), and the desktop **Workspace** view (`apps/desktop/src/WorkspaceView.tsx`). Strictly read-only — no file editing, patch application, terminal execution, or LLM tool calling.
-- **Remaining M7 stages:** proposed diffs, approval-gated edits, and approval-gated tests/commands built on M6's safety core.
+- **M7.2 — Structured Change Plans & Proposed Diffs (Complete):** added SQLite migration v7 (`workspace_proposals`), `backend/app/tools/proposals.py` (strict JSON `ModelPlanOutput` validation, in-process `difflib` unified diffs, explicit cloud-sharing confirmation, zero silent provider fallback, SHA-256 stale-proposal detection, untrusted `<untrusted_file>` framing), authenticated proposal review endpoints (`POST/GET/DELETE`), and the proposal workflow UI inside **Workspace**. Strictly proposal-only — never writes to disk.
+- **Remaining M7 stages:** approval-bound patch application and approval-gated tests/commands built on M6's safety core.
 
 ### M6 — Safety Core, Permissions & Audit
 - Build a structured tool registry and deny-by-default policy gateway.

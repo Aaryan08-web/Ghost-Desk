@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import {
+  CheckCircle2,
   FileText,
   Folder,
   FolderOpen,
@@ -8,10 +9,17 @@ import {
   Lock,
   RefreshCw,
   ShieldAlert,
+  Sparkles,
   Trash2,
   XCircle,
 } from 'lucide-react'
-import { buildBreadcrumbs, formatBytes, formatExclusionLabel } from './workspaceHelpers'
+import {
+  buildBreadcrumbs,
+  diffLineKind,
+  formatBytes,
+  formatExclusionLabel,
+  formatProposalStatusLabel,
+} from './workspaceHelpers'
 
 type WorkspaceRecord = {
   workspace_id: string
@@ -62,6 +70,43 @@ type FilePreview = {
   content: string
 }
 
+type ProposedDiffChange = {
+  path: string
+  operation: 'modify' | 'create'
+  explanation: string
+  base_sha256: string | null
+  additions: number
+  deletions: number
+  unified_diff: string
+  proposed_content: string
+}
+
+type ProposalRecord = {
+  proposal_id: string
+  workspace_id: string
+  provider: 'local' | 'cloud'
+  model_name: string
+  objective: string
+  title: string
+  status: 'ready' | 'accepted' | 'rejected' | 'stale'
+  stale: boolean
+  stale_reasons: string[]
+  plan: {
+    title: string
+    objective: string
+    summary: string
+    files_examined: string[]
+    changes: ProposedDiffChange[]
+    risks: string[]
+    assumptions: string[]
+    dependencies: string[]
+    unresolved_questions: string[]
+  }
+  base_hashes: Record<string, string>
+  created_at: string
+  updated_at: string
+}
+
 type WorkspaceViewProps = {
   apiToken: string | null
   apiFetch: (path: string, token: string, init?: RequestInit) => Promise<Response>
@@ -80,6 +125,109 @@ export function WorkspaceView({ apiToken, apiFetch }: WorkspaceViewProps) {
   const [busyAdd, setBusyAdd] = useState(false)
   const [feedback, setFeedback] = useState<{ ok: boolean; message: string } | null>(null)
   const [manualPath, setManualPath] = useState('')
+  const [selectedFiles, setSelectedFiles] = useState<string[]>([])
+  const [objective, setObjective] = useState('')
+  const [proposalProvider, setProposalProvider] = useState<'local' | 'cloud'>('local')
+  const [cloudConfirmed, setCloudConfirmed] = useState(false)
+  const [generating, setGenerating] = useState(false)
+  const [proposals, setProposals] = useState<ProposalRecord[]>([])
+  const [proposalBusyId, setProposalBusyId] = useState<string | null>(null)
+
+  const loadProposals = useCallback(async (wsId: string) => {
+    if (!apiToken) return
+    try {
+      const resp = await apiFetch(`/workspaces/proposals?workspace_id=${encodeURIComponent(wsId)}`, apiToken)
+      if (!resp.ok) return
+      const data = (await resp.json()) as ProposalRecord[]
+      setProposals(data)
+    } catch {
+      // Non-blocking refresh failure.
+    }
+  }, [apiToken, apiFetch])
+
+  useEffect(() => {
+    if (selectedId && apiToken) {
+      void loadProposals(selectedId)
+    } else {
+      setProposals([])
+      setSelectedFiles([])
+    }
+  }, [selectedId, apiToken, loadProposals])
+
+  function toggleFileSelection(relPath: string) {
+    setSelectedFiles(prev =>
+      prev.includes(relPath) ? prev.filter(p => p !== relPath) : [...prev, relPath],
+    )
+  }
+
+  async function handleGenerateProposal() {
+    if (!apiToken || !selectedId || generating) return
+    if (selectedFiles.length === 0 || !objective.trim()) return
+    setGenerating(true)
+    setFeedback(null)
+    try {
+      const resp = await apiFetch(`/workspaces/${encodeURIComponent(selectedId)}/proposals`, apiToken, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          objective: objective.trim(),
+          files: selectedFiles,
+          provider: proposalProvider,
+          cloud_confirmed: proposalProvider === 'cloud' ? cloudConfirmed : false,
+        }),
+      })
+      const body = await resp.json().catch(() => null)
+      if (!resp.ok) {
+        throw new Error(body?.detail?.message || body?.detail || `HTTP ${resp.status}`)
+      }
+      setFeedback({ ok: true, message: 'Proposal generated for review. No workspace files were modified.' })
+      setObjective('')
+      setCloudConfirmed(false)
+      await loadProposals(selectedId)
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        message: `Could not generate proposal: ${err instanceof Error ? err.message : 'Unknown error'}`,
+      })
+    } finally {
+      setGenerating(false)
+    }
+  }
+
+  async function handleProposalAction(proposalId: string, action: 'accept' | 'reject' | 'discard') {
+    if (!apiToken || !selectedId || proposalBusyId) return
+    setProposalBusyId(proposalId)
+    setFeedback(null)
+    try {
+      const path =
+        action === 'discard'
+          ? `/workspaces/proposals/${encodeURIComponent(proposalId)}`
+          : `/workspaces/proposals/${encodeURIComponent(proposalId)}/${action}`
+      const method = action === 'discard' ? 'DELETE' : 'POST'
+      const resp = await apiFetch(path, apiToken, { method })
+      const body = await resp.json().catch(() => null)
+      if (!resp.ok) {
+        throw new Error(body?.detail?.message || body?.detail || `HTTP ${resp.status}`)
+      }
+      setFeedback({
+        ok: true,
+        message:
+          action === 'accept'
+            ? 'Plan accepted as a review decision only. No files were modified.'
+            : action === 'reject'
+              ? 'Proposal rejected.'
+              : 'Proposal discarded.',
+      })
+      await loadProposals(selectedId)
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        message: `Could not ${action} proposal: ${err instanceof Error ? err.message : 'Unknown error'}`,
+      })
+    } finally {
+      setProposalBusyId(null)
+    }
+  }
 
   const selectedWorkspace = workspaces.find(w => w.workspace_id === selectedId) ?? null
 
@@ -435,25 +583,36 @@ export function WorkspaceView({ apiToken, apiFetch }: WorkspaceViewProps) {
                     <div className="diagSubList">
                       {listing.entries.map(entry => {
                         const badge = formatExclusionLabel(entry.exclusion_reason)
+                        const isChecked = selectedFiles.includes(entry.relative_path)
                         return (
-                          <button
-                            key={entry.relative_path}
-                            type="button"
-                            className="diagModelRow"
-                            style={{ width: '100%', textAlign: 'left', cursor: 'pointer', background: 'transparent', border: 'none', color: 'inherit' }}
-                            onClick={() => { void handleSelectEntry(entry) }}
-                          >
-                            {entry.entry_type === 'directory' ? (
-                              <Folder size={14}/>
-                            ) : entry.entry_type === 'symlink_blocked' ? (
-                              <Lock size={14}/>
+                          <div key={entry.relative_path} className="diagModelRow" style={{ gap: '8px' }}>
+                            {entry.entry_type === 'file' && entry.previewable ? (
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() => toggleFileSelection(entry.relative_path)}
+                                aria-label={`Select ${entry.relative_path} for proposal`}
+                              />
                             ) : (
-                              <FileText size={14}/>
+                              <span style={{ width: '16px', display: 'inline-block' }} />
                             )}
-                            <code>{entry.name}</code>
-                            <span>{entry.entry_type === 'file' ? formatBytes(entry.size_bytes) : entry.entry_type}</span>
-                            {badge && <em className="diagTag">{badge}</em>}
-                          </button>
+                            <button
+                              type="button"
+                              style={{ flex: 1, display: 'flex', alignItems: 'center', gap: '8px', textAlign: 'left', cursor: 'pointer', background: 'transparent', border: 'none', color: 'inherit', padding: 0 }}
+                              onClick={() => { void handleSelectEntry(entry) }}
+                            >
+                              {entry.entry_type === 'directory' ? (
+                                <Folder size={14}/>
+                              ) : entry.entry_type === 'symlink_blocked' ? (
+                                <Lock size={14}/>
+                              ) : (
+                                <FileText size={14}/>
+                              )}
+                              <code>{entry.name}</code>
+                              <span>{entry.entry_type === 'file' ? formatBytes(entry.size_bytes) : entry.entry_type}</span>
+                              {badge && <em className="diagTag">{badge}</em>}
+                            </button>
+                          </div>
                         )
                       })}
                     </div>
@@ -488,6 +647,151 @@ export function WorkspaceView({ apiToken, apiFetch }: WorkspaceViewProps) {
               )}
             </div>
           )}
+
+          {selectedWorkspace && (
+            <div className="settingsCard">
+              <div className="settingsCardHead">
+                <Sparkles size={15}/>
+                <b>Propose Change Plan (No File Writes)</b>
+                <em className="diagTag">{generating ? 'Generating' : 'Draft'}</em>
+              </div>
+              <p className="settingsMuted">
+                Explicitly check files above to include them in a structured change plan and proposed unified diff. GHOST will never apply diffs or edit workspace files in this milestone.
+              </p>
+              <div className="settingsMuted">
+                Selected files ({selectedFiles.length}): {selectedFiles.length === 0 ? 'none' : selectedFiles.map(f => `\`${f}\``).join(', ')}
+              </div>
+              <textarea
+                className="convEditInput"
+                rows={3}
+                value={objective}
+                onChange={e => setObjective(e.target.value)}
+                placeholder="Describe the change you want GHOST to plan…"
+                aria-label="Requested change objective"
+                style={{ width: '100%', resize: 'vertical', marginTop: '6px' }}
+              />
+              <div className="settingsActions" style={{ marginTop: '8px' }}>
+                <select
+                  value={proposalProvider}
+                  onChange={e => {
+                    setProposalProvider(e.target.value as 'local' | 'cloud')
+                    setCloudConfirmed(false)
+                  }}
+                  aria-label="Proposal AI provider"
+                >
+                  <option value="local">Local model (Ollama)</option>
+                  <option value="cloud">Cloud model (requires confirmation)</option>
+                </select>
+                <button
+                  type="button"
+                  className="settingsBtn primary"
+                  disabled={
+                    !apiToken ||
+                    generating ||
+                    selectedFiles.length === 0 ||
+                    !objective.trim() ||
+                    (proposalProvider === 'cloud' && !cloudConfirmed)
+                  }
+                  onClick={() => { void handleGenerateProposal() }}
+                >
+                  <Sparkles size={13}/> {generating ? 'Generating…' : 'Generate Change Plan'}
+                </button>
+              </div>
+              {proposalProvider === 'cloud' && (
+                <label className="settingsAlert error" style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '8px', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={cloudConfirmed}
+                    onChange={e => setCloudConfirmed(e.target.checked)}
+                  />
+                  <span>I confirm that the selected workspace files above will be sent to the configured cloud AI provider.</span>
+                </label>
+              )}
+            </div>
+          )}
+
+          {selectedWorkspace && proposals.map(prop => (
+            <article key={prop.proposal_id} className="settingsCard">
+              <div className="settingsCardHead">
+                <FileText size={15}/>
+                <b>{prop.title}</b>
+                <em className={`diagTag${prop.stale ? ' live' : ''}`}>
+                  {formatProposalStatusLabel(prop.status, prop.stale)}
+                </em>
+                <span className="settingsMuted">{prop.provider} · {prop.model_name}</span>
+              </div>
+              <p>{prop.plan.summary}</p>
+              {prop.stale && (
+                <div className="settingsAlert error" role="alert">
+                  <ShieldAlert size={14}/>
+                  <span>Stale proposal — source files changed ({prop.stale_reasons.join(', ')}). Regenerate before reviewing.</span>
+                </div>
+              )}
+              {prop.plan.changes.map(ch => (
+                <div key={`${prop.proposal_id}-${ch.path}`} style={{ marginTop: '10px' }}>
+                  <div className="settingsMuted">
+                    <b>{ch.operation === 'create' ? 'NEW FILE' : 'MODIFY'}</b> <code>{ch.path}</code> (+{ch.additions} / -{ch.deletions}) — {ch.explanation}
+                  </div>
+                  <pre style={{ margin: '6px 0 0', padding: '10px', overflowX: 'auto', fontSize: '12px', background: 'rgba(0,0,0,0.32)', borderRadius: '8px' }}>
+                    {ch.unified_diff.split('\n').map((line, i) => {
+                      const kind = diffLineKind(line)
+                      const color =
+                        kind === 'add' ? '#6ee7b7' : kind === 'del' ? '#fca5a5' : kind === 'hunk' ? '#93c5fd' : kind === 'meta' ? '#cbd5e1' : undefined
+                      return (
+                        <div key={i} style={color ? { color } : undefined}>
+                          {line || ' '}
+                        </div>
+                      )
+                    })}
+                  </pre>
+                </div>
+              ))}
+              {prop.plan.risks.length > 0 && (
+                <div style={{ marginTop: '8px' }}>
+                  <small>Risks</small>
+                  <ul className="diagWarnings">{prop.plan.risks.map((r, i) => <li key={i}>{r}</li>)}</ul>
+                </div>
+              )}
+              {prop.plan.assumptions.length > 0 && (
+                <div style={{ marginTop: '8px' }}>
+                  <small>Assumptions</small>
+                  <ul className="diagWarnings">{prop.plan.assumptions.map((a, i) => <li key={i}>{a}</li>)}</ul>
+                </div>
+              )}
+              {prop.plan.unresolved_questions.length > 0 && (
+                <div style={{ marginTop: '8px' }}>
+                  <small>Unresolved Questions</small>
+                  <ul className="diagWarnings">{prop.plan.unresolved_questions.map((q, i) => <li key={i}>{q}</li>)}</ul>
+                </div>
+              )}
+              <div className="settingsActions" style={{ marginTop: '10px' }}>
+                <button
+                  type="button"
+                  className="settingsBtn primary"
+                  disabled={proposalBusyId === prop.proposal_id || prop.stale || prop.status === 'accepted' || prop.status === 'rejected'}
+                  onClick={() => { void handleProposalAction(prop.proposal_id, 'accept') }}
+                >
+                  <CheckCircle2 size={13}/> Accept Plan (No Write)
+                </button>
+                <button
+                  type="button"
+                  className="settingsBtn"
+                  disabled={proposalBusyId === prop.proposal_id || prop.status === 'rejected'}
+                  onClick={() => { void handleProposalAction(prop.proposal_id, 'reject') }}
+                >
+                  <XCircle size={13}/> Reject
+                </button>
+                <button
+                  type="button"
+                  className="settingsBtn danger"
+                  disabled={proposalBusyId === prop.proposal_id}
+                  onClick={() => { void handleProposalAction(prop.proposal_id, 'discard') }}
+                >
+                  <Trash2 size={13}/> Discard
+                </button>
+              </div>
+            </article>
+          ))}
         </div>
       </div>
     </section>

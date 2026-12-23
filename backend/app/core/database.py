@@ -363,6 +363,30 @@ def _apply_workspaces_table(db: sqlite3.Connection) -> None:
     )
 
 
+def _apply_workspace_proposals_table(db: sqlite3.Connection) -> None:
+    """Migration 7: add persistent table for proposal-only change plans and diffs."""
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS workspace_proposals (
+            proposal_id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            provider TEXT NOT NULL CHECK (provider IN ('local', 'cloud')),
+            model_name TEXT NOT NULL,
+            objective TEXT NOT NULL,
+            title TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('ready', 'accepted', 'rejected')),
+            plan_json TEXT NOT NULL,
+            base_hashes_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (workspace_id) REFERENCES workspaces(workspace_id)
+        )"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_workspace_proposals_workspace_created
+        ON workspace_proposals (workspace_id, created_at DESC)"""
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         version=1,
@@ -393,6 +417,11 @@ MIGRATIONS: tuple[Migration, ...] = (
         version=6,
         name="add_workspaces_table",
         apply=_apply_workspaces_table,
+    ),
+    Migration(
+        version=7,
+        name="add_workspace_proposals_table",
+        apply=_apply_workspace_proposals_table,
     ),
 )
 

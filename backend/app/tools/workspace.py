@@ -276,6 +276,7 @@ def _resolve_contained_path(
     relative_path: str,
     *,
     allow_root: bool = False,
+    allow_missing_leaf: bool = False,
 ) -> tuple[Path, str]:
     """Safely resolve a relative path strictly inside ``root`` without following links."""
     if not isinstance(relative_path, str):
@@ -315,9 +316,21 @@ def _resolve_contained_path(
 
     # Walk each component using lstat so symlinks/junctions are never traversed.
     current = root
-    for seg in segments:
+    last_idx = len(segments) - 1
+    for idx, seg in enumerate(segments):
         current = current / seg
-        if _is_reparse_point(current):
+        if allow_missing_leaf and idx == last_idx:
+            try:
+                is_link = _is_reparse_point(current)
+            except WorkspacePathError as exc:
+                if isinstance(exc.__cause__, FileNotFoundError):
+                    break
+                raise
+            if is_link:
+                raise WorkspacePathError(
+                    "Access to symbolic links, junctions, or reparse points is blocked."
+                )
+        elif _is_reparse_point(current):
             raise WorkspacePathError("Access to symbolic links, junctions, or reparse points is blocked.")
 
     root_real = os.path.normcase(os.path.realpath(str(root)))
@@ -542,9 +555,13 @@ class WorkspaceService:
         return _row_to_workspace(row)
 
     def remove_workspace(self, workspace_id: str) -> bool:
-        """Remove an allowlist entry ONLY. Never deletes any file or directory."""
+        """Remove an allowlist entry (and its proposals) ONLY. Never deletes disk files."""
         db = self._open_conn()
         try:
+            db.execute(
+                "DELETE FROM workspace_proposals WHERE workspace_id = ?",
+                (workspace_id,),
+            )
             cursor = db.execute(
                 "DELETE FROM workspaces WHERE workspace_id = ?",
                 (workspace_id,),
