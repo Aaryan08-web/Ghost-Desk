@@ -223,7 +223,10 @@ class ToolRegistry:
 def build_default_registry() -> ToolRegistry:
     """Build the default frozen tool registry for application startup.
 
-    No executable tools are registered in M6.1. Policy enforcement (M6.2),
-    approvals, audit logging, and concrete tools are added in later stages.
+    Registers only the narrowly scoped ``workspace.apply_proposal_change``
+    contract for M7.3 exact-action approval binding. No executable handler or
+    file-write implementation exists in M7.3.
     """
-    return ToolRegistry.from_definitions(())
+    from app.tools.workspace_change_tool import build_workspace_apply_tool_definition
+
+    return ToolRegistry.from_definitions((build_workspace_apply_tool_definition(),))

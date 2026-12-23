@@ -12,7 +12,7 @@ This plan is the execution checklist for the repository README. Milestones are s
 | 4 | Complete Desktop Chat Experience | Complete |
 | 5 | Hybrid AI Runtime & Resource Manager | Complete |
 | 6 | Safety Core, Permissions & Audit | Complete |
-| 7 | File & Software Project Intelligence | In Progress (M7.1–M7.2 complete) |
+| 7 | File & Software Project Intelligence | In Progress (M7.1–M7.3 complete) |
 | 8 | Persistent Memory & Personalization | Planned |
 | 9 | Voice, Integrations & Automation | Planned |
 | 10 | Release, Installer & Quality | Planned |
@@ -103,7 +103,8 @@ Completed on `main` (M6.1, M6.1.1, M6.1.2, M6.2, M6.2.1, M6.3, M6.3.1, M6.4.1, M
 
 - **M7.1 — Secure Workspace & Read-Only File Intelligence (Complete):** added SQLite migration v6 (`workspaces` allowlist table with Windows case-insensitive uniqueness), `backend/app/tools/workspace.py` (strict containment, symlink/junction/reparse-point blocking, entry/depth/size/UTF-8 limits, sensitive-file exclusions), authenticated read-only workspace API routes, native Windows directory-picker Tauri command (`pick_workspace_directory`), and the desktop **Workspace** view (`apps/desktop/src/WorkspaceView.tsx`). Strictly read-only — no file editing, patch application, terminal execution, or LLM tool calling.
 - **M7.2 — Structured Change Plans & Proposed Diffs (Complete):** added SQLite migration v7 (`workspace_proposals`), `backend/app/tools/proposals.py` (strict JSON `ModelPlanOutput` validation, in-process `difflib` unified diffs, explicit cloud-sharing confirmation, zero silent provider fallback, SHA-256 stale-proposal detection, untrusted `<untrusted_file>` framing), authenticated proposal review endpoints (`POST/GET/DELETE`), and the proposal workflow UI inside **Workspace**. Strictly proposal-only — never writes to disk.
-- **Remaining M7 stages:** approval-bound patch application and approval-gated tests/commands built on M6's safety core.
+- **M7.3 — Exact-Action Approval Binding for Workspace Changes (Complete):** added immutable `workspace.apply_proposal_change` contract (`backend/app/tools/workspace_change_tool.py`) to the frozen default registry (no handler/executor), `proposed_sha256` & `change_id` binding in `ProposalService`, `POST /api/workspaces/proposals/{proposal_id}/changes/{change_index}/approval` integrated with M6 `ApprovalService`/`PolicyGateway`/`AuditService`/`EmergencyStopService`, and **Request Approval** + **Open Approvals** UI controls in **Workspace**. No file writes or execution exist yet.
+- **Remaining M7 stage:** M7.4 approval-bound file application with execution journal, atomic writes, and recovery.
 
 ### M6 — Safety Core, Permissions & Audit
 - Build a structured tool registry and deny-by-default policy gateway.

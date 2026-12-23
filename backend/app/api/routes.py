@@ -68,6 +68,7 @@ from app.tools import (
     EmergencyStopService,
     EmergencyStopStateError,
     MAX_APPROVAL_TTL_SECONDS,
+    PermissionScope,
     PolicyContext,
     PolicyRules,
     ProposalCloudConfirmationRequiredError,
@@ -1269,3 +1270,66 @@ async def discard_workspace_proposal(proposal_id: str):
     if not deleted:
         raise HTTPException(status_code=404, detail="Proposal not found.")
     return {"discarded": True, "proposal_id": proposal_id}
+
+
+def _build_trusted_proposal_approval_context() -> PolicyContext:
+    """Trusted server-side context for requesting workspace change approvals only.
+
+    Under ``PolicyRules.default_ghost_policy()``, ``reversible_write`` always
+    yields ``REQUIRE_APPROVAL`` (never ``ALLOW``).
+    """
+    current = get_settings()
+    session_id = current.ghost_instance_id or "local-session"
+    return PolicyContext(
+        principal_id="local_user",
+        session_id=session_id,
+        granted_scopes=frozenset(
+            {
+                PermissionScope.PROJECT_MODIFY,
+                PermissionScope.FILESYSTEM_WRITE,
+            }
+        ),
+        rules=PolicyRules.default_ghost_policy(),
+    )
+
+
+@router.post(
+    "/workspaces/proposals/{proposal_id}/changes/{change_index}/approval",
+    status_code=status.HTTP_201_CREATED,
+)
+async def request_proposal_change_approval(proposal_id: str, change_index: int):
+    proposal_service = get_proposal_service()
+    approval_service = get_approval_service()
+    context = _build_trusted_proposal_approval_context()
+    try:
+        record = proposal_service.request_change_approval(
+            proposal_id=proposal_id,
+            change_index=change_index,
+            approval_service=approval_service,
+            context=context,
+        )
+    except EmergencyStopActiveError as exc:
+        raise HTTPException(
+            status_code=423,
+            detail={"reason_code": exc.reason_code, "message": str(exc)},
+        ) from exc
+    except ProposalNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Proposal not found.") from exc
+    except WorkspaceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Workspace not found.") from exc
+    except WorkspaceDisabledError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (ProposalStaleError, ProposalStateError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (ProposalValidationError, WorkspacePathError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ApprovalPolicyRejectedError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "status": exc.decision.status.value,
+                "reason_code": exc.decision.reason_code.value,
+                "message": exc.decision.message,
+            },
+        ) from exc
+    return record.to_public_dict()

@@ -1065,6 +1065,7 @@ export default function App() {
         <WorkspaceView
           apiToken={getValidSession()?.api_token ?? null}
           apiFetch={apiFetch}
+          onOpenApprovals={() => setActiveView('approvals')}
         />
       ) : activeView === 'approvals' ? (
         <ApprovalsView

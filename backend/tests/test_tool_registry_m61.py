@@ -340,10 +340,12 @@ def test_security_boundaries_no_model_registration_or_execution() -> None:
             input_model=_SampleReadArgs,
         )
 
-    # Default registry is frozen, empty, and exposes no execution methods.
+    # Default registry is frozen, holds only the M7.3 approval contract, and exposes no execution methods.
     default_reg = build_default_registry()
     assert default_reg.is_frozen is True
-    assert default_reg.list_metadata(include_disabled=True) == ()
+    assert [m.name for m in default_reg.list_metadata(include_disabled=True)] == [
+        "workspace.apply_proposal_change"
+    ]
     for forbidden_attr in ("execute", "run", "call", "invoke", "dispatch", "handlers"):
         assert not hasattr(default_reg, forbidden_attr)
         assert not hasattr(_read_tool(), forbidden_attr)

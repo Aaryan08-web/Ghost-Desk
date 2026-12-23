@@ -292,6 +292,14 @@ GHOST's proposal-only change planning service lives in `backend/app/tools/propos
 - **In-process diffs & strict schema:** models must return strict JSON matching `ModelPlanOutput` (`extra="forbid"`). Unified diffs are generated purely in-process via Python `difflib` (no shell or Git commands). `modify` may target only user-selected files; `create` rejects existing and sensitive paths.
 - **Stale protection & retention:** every proposal records base SHA-256 hashes of all selected source files. Reading/accepting revalidates hashes and marks modified/missing files `Stale`. Proposals persist locally until **Discard** deletes the stored row. **Accept Plan** records review acceptance only — M7.2 **never writes, creates, modifies, or deletes workspace files**.
 
+## Exact-Action Approval Binding for Workspace Changes (M7.3)
+
+M7.3 connects accepted M7.2 proposals to M6's exact-action approval system **without implementing file writes**.
+
+- **Single registered contract (`workspace.apply_proposal_change`):** defined in `backend/app/tools/workspace_change_tool.py` (`risk_level: reversible_write`, `required_scopes: {project.modify, filesystem.write}`, strict `ApplyProposalChangeArgs` with `extra="forbid"`). No handler or executor is attached.
+- **Per-file exact-action binding:** `POST /api/workspaces/proposals/{proposal_id}/changes/{change_index}/approval` revalidates that the proposal is `accepted` and fresh, rechecks workspace containment/ADS/reparse-point rules, verifies base and proposed SHA-256 hashes, rejects duplicate active approvals for the same target, and creates a separate M6 `pending` approval through `ApprovalService` (blocked while emergency stop is active).
+- **Still no disk writes:** generating a proposal, accepting a plan, requesting approval, and approving in **Approvals** do **not** modify or create workspace files. Approval-bound file application belongs to M7.4.
+
 ## Configure AI
 
 Copy `backend/.env.example` to `backend/.env` (created automatically by `scripts/install.ps1`) and adjust as needed:

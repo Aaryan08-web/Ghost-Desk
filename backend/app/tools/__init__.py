@@ -103,6 +103,12 @@ from app.tools.workspace import (
     WorkspaceRecord,
     WorkspaceService,
 )
+from app.tools.workspace_change_tool import (
+    WORKSPACE_APPLY_TOOL_NAME,
+    WORKSPACE_APPLY_TOOL_VERSION,
+    ApplyProposalChangeArgs,
+    build_workspace_apply_tool_definition,
+)
 
 __all__ = [
     "ACTION_DIGEST_VERSION",
@@ -183,9 +189,13 @@ __all__ = [
     "WorkspaceRecord",
     "WorkspaceService",
     "append_audit_event_in_tx",
+    "WORKSPACE_APPLY_TOOL_NAME",
+    "WORKSPACE_APPLY_TOOL_VERSION",
+    "ApplyProposalChangeArgs",
     "build_canonical_action_payload",
     "build_canonical_audit_payload",
     "build_default_registry",
+    "build_workspace_apply_tool_definition",
     "compute_action_digest",
     "compute_audit_event_hash",
     "is_emergency_stop_active_in_tx",

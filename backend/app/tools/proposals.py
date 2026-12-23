@@ -33,6 +33,13 @@ from app.core.database import (
     _resolve_db_path,
 )
 from app.core.providers import ModelRouter, ProviderError
+from app.tools.approvals import (
+    DEFAULT_APPROVAL_TTL_SECONDS,
+    ApprovalRecord,
+    ApprovalService,
+    ApprovalStatus,
+)
+from app.tools.policy import PolicyContext
 from app.tools.workspace import (
     WorkspaceDisabledError,
     WorkspaceError,
@@ -496,9 +503,11 @@ class ProposalService:
         seen_targets: set[str] = set()
         built_changes: list[dict[str, Any]] = []
         for change in validated_plan.changes:
-            proposed_size = len(change.proposed_content.encode("utf-8"))
+            proposed_bytes = change.proposed_content.encode("utf-8")
+            proposed_size = len(proposed_bytes)
             if proposed_size > MAX_NEW_FILE_BYTES:
                 raise ProposalValidationError("Proposed file content exceeds maximum size limit.")
+            proposed_sha256 = _sha256_bytes(proposed_bytes)
             target, rel_posix = _resolve_contained_path(
                 root_path,
                 change.path,
@@ -540,10 +549,13 @@ class ProposalService:
             )
             built_changes.append(
                 {
+                    "change_id": f"chg-{len(built_changes)}",
+                    "change_index": len(built_changes),
                     "path": canonical_rel,
                     "operation": change.operation,
                     "explanation": change.explanation,
                     "base_sha256": base_hash,
+                    "proposed_sha256": proposed_sha256,
                     "additions": additions,
                     "deletions": deletions,
                     "unified_diff": diff_text,
@@ -684,3 +696,130 @@ class ProposalService:
             return cursor.rowcount > 0
         finally:
             db.close()
+
+    def request_change_approval(
+        self,
+        *,
+        proposal_id: str,
+        change_index: int,
+        approval_service: ApprovalService,
+        context: PolicyContext,
+        ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
+    ) -> ApprovalRecord:
+        """Create an exact-action M6 approval request for one accepted proposal change.
+
+        Strictly approval preparation only — NEVER modifies any workspace file.
+        """
+        from app.tools.workspace_change_tool import WORKSPACE_APPLY_TOOL_NAME
+
+        record = self.get_proposal(proposal_id)
+        if record.stale:
+            raise ProposalStaleError(
+                "Cannot request approval for a stale proposal. Regenerate it from current files."
+            )
+        if record.status != "accepted":
+            raise ProposalStateError(
+                "Proposal must be accepted before requesting exact-action approval."
+            )
+
+        changes = record.plan.get("changes", [])
+        if (
+            isinstance(change_index, bool)
+            or not isinstance(change_index, int)
+            or change_index < 0
+            or change_index >= len(changes)
+        ):
+            raise ProposalValidationError("Requested proposal change index does not exist.")
+
+        change = changes[change_index]
+        if not isinstance(change, dict):
+            raise ProposalValidationError("Stored proposal change is invalid.")
+
+        operation = change.get("operation")
+        if operation not in ("modify", "create"):
+            raise ProposalValidationError("Unsupported proposal change operation.")
+
+        raw_rel = change.get("path")
+        proposed_content = change.get("proposed_content")
+        if not isinstance(raw_rel, str) or not isinstance(proposed_content, str):
+            raise ProposalValidationError("Stored proposal change is incomplete.")
+
+        proposed_bytes = proposed_content.encode("utf-8")
+        if len(proposed_bytes) > MAX_NEW_FILE_BYTES:
+            raise ProposalValidationError("Proposed file content exceeds maximum size limit.")
+        actual_proposed_sha256 = _sha256_bytes(proposed_bytes)
+        stored_proposed_sha256 = change.get("proposed_sha256")
+        if stored_proposed_sha256 is not None:
+            if not isinstance(stored_proposed_sha256, str) or not secrets.compare_digest(
+                actual_proposed_sha256, stored_proposed_sha256
+            ):
+                raise ProposalValidationError("Proposed content hash mismatch detected.")
+
+        _, root_path = self._workspaces._get_enabled_workspace_root(record.workspace_id)
+        target, canonical_rel = _resolve_contained_path(
+            root_path,
+            raw_rel,
+            allow_root=False,
+            allow_missing_leaf=(operation == "create"),
+        )
+        previewable, reason = _classify_previewability(target.name, len(proposed_bytes))
+        if not previewable:
+            raise ProposalValidationError(
+                f"Target file cannot be approved ({reason or 'unsupported_type'})."
+            )
+
+        base_hash: str | None = change.get("base_sha256")
+        if operation == "modify":
+            expected_base = record.base_hashes.get(canonical_rel)
+            if not isinstance(base_hash, str) or expected_base is None or not secrets.compare_digest(
+                base_hash, expected_base
+            ):
+                raise ProposalValidationError("Modification base SHA-256 does not match proposal.")
+            st = os.lstat(target)
+            if not stat.S_ISREG(st.st_mode):
+                raise ProposalStaleError("Target file is no longer a regular file.")
+            current_hash = _sha256_bytes(_read_bounded_bytes(target, MAX_SINGLE_FILE_BYTES))
+            if not secrets.compare_digest(current_hash, base_hash):
+                raise ProposalStaleError("Target file changed since proposal generation.")
+        else:
+            if base_hash is not None:
+                raise ProposalValidationError("File creation must not include a base SHA-256 hash.")
+            if os.path.lexists(target):
+                raise ProposalStaleError("Create target already exists on disk.")
+
+        # Prevent duplicate conflicting pending/approved requests for the same target.
+        norm_target = os.path.normcase(canonical_rel)
+        for existing in approval_service.list_approvals(limit=200):
+            if existing.status not in (ApprovalStatus.PENDING, ApprovalStatus.APPROVED):
+                continue
+            if existing.tool_name != WORKSPACE_APPLY_TOOL_NAME:
+                continue
+            try:
+                args = json.loads(existing.canonical_arguments_json)
+            except ValueError:
+                continue
+            if (
+                args.get("workspace_id") == record.workspace_id
+                and args.get("proposal_id") == record.proposal_id
+                and isinstance(args.get("relative_path"), str)
+                and os.path.normcase(args["relative_path"]) == norm_target
+            ):
+                raise ProposalStateError(
+                    "An active pending or approved request already exists for this file change."
+                )
+
+        raw_arguments = {
+            "workspace_id": record.workspace_id,
+            "proposal_id": record.proposal_id,
+            "change_index": change_index,
+            "relative_path": canonical_rel,
+            "operation": operation,
+            "base_sha256": base_hash,
+            "proposed_sha256": actual_proposed_sha256,
+        }
+        return approval_service.create_approval_request(
+            WORKSPACE_APPLY_TOOL_NAME,
+            raw_arguments,
+            context,
+            ttl_seconds=ttl_seconds,
+        )

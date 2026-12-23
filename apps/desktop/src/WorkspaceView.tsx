@@ -9,6 +9,7 @@ import {
   Lock,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Trash2,
   XCircle,
@@ -71,10 +72,13 @@ type FilePreview = {
 }
 
 type ProposedDiffChange = {
+  change_id?: string
+  change_index?: number
   path: string
   operation: 'modify' | 'create'
   explanation: string
   base_sha256: string | null
+  proposed_sha256?: string
   additions: number
   deletions: number
   unified_diff: string
@@ -110,9 +114,10 @@ type ProposalRecord = {
 type WorkspaceViewProps = {
   apiToken: string | null
   apiFetch: (path: string, token: string, init?: RequestInit) => Promise<Response>
+  onOpenApprovals?: () => void
 }
 
-export function WorkspaceView({ apiToken, apiFetch }: WorkspaceViewProps) {
+export function WorkspaceView({ apiToken, apiFetch, onOpenApprovals }: WorkspaceViewProps) {
   const [workspaces, setWorkspaces] = useState<WorkspaceRecord[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [currentPath, setCurrentPath] = useState('')
@@ -132,6 +137,41 @@ export function WorkspaceView({ apiToken, apiFetch }: WorkspaceViewProps) {
   const [generating, setGenerating] = useState(false)
   const [proposals, setProposals] = useState<ProposalRecord[]>([])
   const [proposalBusyId, setProposalBusyId] = useState<string | null>(null)
+  const [changeApprovals, setChangeApprovals] = useState<Record<string, { approval_id: string; status: string }>>({})
+  const [requestingKey, setRequestingKey] = useState<string | null>(null)
+
+  async function handleRequestChangeApproval(proposalId: string, changeIndex: number) {
+    if (!apiToken || requestingKey) return
+    const key = `${proposalId}:${changeIndex}`
+    setRequestingKey(key)
+    setFeedback(null)
+    try {
+      const resp = await apiFetch(
+        `/workspaces/proposals/${encodeURIComponent(proposalId)}/changes/${changeIndex}/approval`,
+        apiToken,
+        { method: 'POST' },
+      )
+      const body = await resp.json().catch(() => null)
+      if (!resp.ok) {
+        throw new Error(body?.detail?.message || body?.detail || `HTTP ${resp.status}`)
+      }
+      setChangeApprovals(prev => ({
+        ...prev,
+        [key]: { approval_id: String(body.approval_id), status: String(body.status) },
+      }))
+      setFeedback({
+        ok: true,
+        message: 'Exact-action approval requested. Approving it does not modify files yet.',
+      })
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        message: `Could not request approval: ${err instanceof Error ? err.message : 'Unknown error'}`,
+      })
+    } finally {
+      setRequestingKey(null)
+    }
+  }
 
   const loadProposals = useCallback(async (wsId: string) => {
     if (!apiToken) return
@@ -727,10 +767,17 @@ export function WorkspaceView({ apiToken, apiFetch }: WorkspaceViewProps) {
                   <span>Stale proposal — source files changed ({prop.stale_reasons.join(', ')}). Regenerate before reviewing.</span>
                 </div>
               )}
-              {prop.plan.changes.map(ch => (
+              {prop.plan.changes.map((ch, idx) => {
+                const approvalKey = `${prop.proposal_id}:${idx}`
+                const reqApproval = changeApprovals[approvalKey]
+                return (
                 <div key={`${prop.proposal_id}-${ch.path}`} style={{ marginTop: '10px' }}>
                   <div className="settingsMuted">
                     <b>{ch.operation === 'create' ? 'NEW FILE' : 'MODIFY'}</b> <code>{ch.path}</code> (+{ch.additions} / -{ch.deletions}) — {ch.explanation}
+                  </div>
+                  <div className="settingsMuted" style={{ fontSize: '11px', marginTop: '2px' }}>
+                    {ch.base_sha256 && <>Base SHA-256: <code title={ch.base_sha256}>{ch.base_sha256.slice(0, 12)}…</code> · </>}
+                    {ch.proposed_sha256 && <>Proposed SHA-256: <code title={ch.proposed_sha256}>{ch.proposed_sha256.slice(0, 12)}…</code></>}
                   </div>
                   <pre style={{ margin: '6px 0 0', padding: '10px', overflowX: 'auto', fontSize: '12px', background: 'rgba(0,0,0,0.32)', borderRadius: '8px' }}>
                     {ch.unified_diff.split('\n').map((line, i) => {
@@ -744,8 +791,34 @@ export function WorkspaceView({ apiToken, apiFetch }: WorkspaceViewProps) {
                       )
                     })}
                   </pre>
+                  {prop.status === 'accepted' && !prop.stale && (
+                    <div className="settingsActions" style={{ marginTop: '6px' }}>
+                      {reqApproval ? (
+                        <>
+                          <span className="settingsMuted">
+                            Approval <code>{reqApproval.approval_id.slice(0, 10)}…</code> ({reqApproval.status}) — does not apply file changes yet.
+                          </span>
+                          {onOpenApprovals && (
+                            <button type="button" className="settingsBtn" onClick={onOpenApprovals}>
+                              <ShieldCheck size={13}/> Open Approvals
+                            </button>
+                          )}
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="settingsBtn"
+                          disabled={requestingKey === approvalKey}
+                          onClick={() => { void handleRequestChangeApproval(prop.proposal_id, idx) }}
+                        >
+                          <ShieldCheck size={13}/> {requestingKey === approvalKey ? 'Requesting…' : 'Request Approval'}
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
-              ))}
+                )
+              })}
               {prop.plan.risks.length > 0 && (
                 <div style={{ marginTop: '8px' }}>
                   <small>Risks</small>
