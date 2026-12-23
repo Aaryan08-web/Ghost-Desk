@@ -269,7 +269,9 @@ def test_case_c_deletes_verified_backup_and_marks_applied(tmp_path: Path) -> Non
 
     with exec_mod._Win32ExclusiveFileHandle(backup_path, 1024) as bh:
         t_id = bh.identity
-    assert t_id is not None
+    with exec_mod._Win32ExclusiveFileHandle(env["target"], 1024) as sh:
+        s_id = sh.identity
+    assert t_id is not None and s_id is not None
 
     with connect(env["db_path"]) as db:
         db.execute(
@@ -277,10 +279,11 @@ def test_case_c_deletes_verified_backup_and_marks_applied(tmp_path: Path) -> Non
                 execution_id, approval_id, tool_name, tool_version, action_digest,
                 workspace_id, proposal_id, change_index, relative_path, operation,
                 base_sha256, proposed_sha256, staging_name,
+                staging_vol_serial, staging_file_index_high, staging_file_index_low,
                 backup_name, target_vol_serial, target_file_index_high, target_file_index_low,
                 state, created_at, updated_at
             ) VALUES (?, ?, 'workspace.apply_proposal_change', '1.0', ?, ?, ?, 0, 'app.py', 'modify',
-                ?, ?, ?, ?, ?, ?, ?, 'staged', '2026-12-23T12:00:00Z', '2026-12-23T12:00:00Z')""",
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'staged', '2026-12-23T12:00:00Z', '2026-12-23T12:00:00Z')""",
             (
                 eid,
                 env["approval"].approval_id,
@@ -290,6 +293,9 @@ def test_case_c_deletes_verified_backup_and_marks_applied(tmp_path: Path) -> Non
                 _sha256(b"print('old')\n"),
                 _sha256(b"print('new')\n"),
                 sname,
+                s_id[0],
+                s_id[1],
+                s_id[2],
                 bname,
                 t_id[0],
                 t_id[1],
@@ -328,16 +334,21 @@ def test_backup_identity_mismatch_preserves_artifact(tmp_path: Path) -> None:
     if new_id == orig_id:
         pytest.skip("NTFS reused the same file index immediately")
 
+    with exec_mod._Win32ExclusiveFileHandle(env["target"], 1024) as sh:
+        s_id = sh.identity
+    assert s_id is not None
+
     with connect(env["db_path"]) as db:
         db.execute(
             """INSERT INTO workspace_change_executions (
                 execution_id, approval_id, tool_name, tool_version, action_digest,
                 workspace_id, proposal_id, change_index, relative_path, operation,
                 base_sha256, proposed_sha256, staging_name,
+                staging_vol_serial, staging_file_index_high, staging_file_index_low,
                 backup_name, target_vol_serial, target_file_index_high, target_file_index_low,
                 state, created_at, updated_at
             ) VALUES (?, ?, 'workspace.apply_proposal_change', '1.0', ?, ?, ?, 0, 'app.py', 'modify',
-                ?, ?, ?, ?, ?, ?, ?, 'staged', '2026-12-23T12:00:00Z', '2026-12-23T12:00:00Z')""",
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'staged', '2026-12-23T12:00:00Z', '2026-12-23T12:00:00Z')""",
             (
                 eid,
                 env["approval"].approval_id,
@@ -347,6 +358,9 @@ def test_backup_identity_mismatch_preserves_artifact(tmp_path: Path) -> None:
                 _sha256(b"print('old')\n"),
                 _sha256(b"print('new')\n"),
                 sname,
+                s_id[0],
+                s_id[1],
+                s_id[2],
                 bname,
                 orig_id[0],
                 orig_id[1],

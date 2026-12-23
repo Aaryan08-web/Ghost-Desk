@@ -183,6 +183,17 @@ class _WIN32_FIND_STREAM_DATA(ctypes.Structure):
     ]
 
 
+class _IO_STATUS_BLOCK(ctypes.Structure):
+    _fields_ = [
+        ("Status", ctypes.c_ssize_t),
+        ("Information", ctypes.c_size_t),
+    ]
+
+
+_FILE_STREAM_INFORMATION_CLASS = 22
+_STATUS_BUFFER_OVERFLOW = -0x7FFFFFFB  # 0x80000005 as signed LONG
+
+
 FileIdentity = tuple[int, int, int]  # (volume_serial, file_index_high, file_index_low)
 
 
@@ -582,8 +593,84 @@ class _Win32ExclusiveFileHandle:
             raise
         return self
 
+    def has_alternate_data_streams(self) -> bool:
+        """Inspect NTFS streams directly on this exclusive open handle.
+
+        Uses ``ntdll.NtQueryInformationFile(FileStreamInformation)`` so no
+        pathname race exists between ADS inspection and replacement. Fails
+        closed if stream enumeration cannot be completed reliably.
+        """
+        if self._handle is None:
+            raise ExecutionError("handle_closed", "File handle is closed.")
+        ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+        ntdll.NtQueryInformationFile.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_IO_STATUS_BLOCK),
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            ctypes.c_int,
+        ]
+        ntdll.NtQueryInformationFile.restype = wintypes.LONG
+
+        buf_len = 4096
+        iosb = _IO_STATUS_BLOCK()
+        for _ in range(5):
+            buf = ctypes.create_string_buffer(buf_len)
+            status = int(
+                ntdll.NtQueryInformationFile(
+                    self._handle,
+                    ctypes.byref(iosb),
+                    buf,
+                    buf_len,
+                    _FILE_STREAM_INFORMATION_CLASS,
+                )
+            )
+            if status == _STATUS_BUFFER_OVERFLOW:
+                buf_len *= 2
+                continue
+            if status != 0:
+                raise ExecutionError(
+                    "ads_inspection_failed",
+                    f"Handle-bound ADS enumeration failed (NTSTATUS {status:#x}).",
+                )
+            offset = 0
+            while offset + 24 <= buf_len:
+                next_off = ctypes.c_uint32.from_buffer_copy(buf.raw, offset).value
+                name_len = ctypes.c_uint32.from_buffer_copy(buf.raw, offset + 4).value
+                end = offset + 24 + name_len
+                if end > buf_len:
+                    raise ExecutionError(
+                        "ads_inspection_failed",
+                        "Malformed stream information buffer returned by Windows.",
+                    )
+                name = buf.raw[offset + 24 : end].decode("utf-16-le", errors="strict")
+                if name and name.lower() != "::$data":
+                    return True
+                if next_off == 0:
+                    return False
+                offset += next_off
+            return False
+        raise ExecutionError(
+            "ads_inspection_failed",
+            "Stream enumeration buffer exceeded retry limit.",
+        )
+
     def copy_metadata_from(self, source: "_Win32ExclusiveFileHandle") -> None:
-        """Copy NTFS DACL and preserved basic file attributes from ``source`` handle."""
+        """Copy supported NTFS metadata from ``source`` handle onto this handle.
+
+        Preserves:
+        - Discretionary ACL (DACL via ``GetSecurityInfo``/``SetSecurityInfo``).
+        - Basic file attributes (``HIDDEN``, ``SYSTEM``, ``ARCHIVE``,
+          ``NOT_CONTENT_INDEXED``).
+        - ``CreationTime`` and ``LastWriteTime`` timestamps (via
+          ``FILE_BASIC_INFO``).
+
+        Explicit limitations (not copied automatically):
+        - File owner, primary group, SACL, and DACL control/inheritance flags
+          (typically require elevated privileges).
+        - Alternate data streams (targets with non-default ADS are rejected
+          before modification so streams are never silently lost).
+        """
         if self._handle is None or source._handle is None:
             raise ExecutionError("handle_closed", "File handle is closed.")
         adv = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -610,6 +697,13 @@ class _Win32ExclusiveFileHandle:
         adv.SetSecurityInfo.restype = wintypes.DWORD
         self._k32.LocalFree.argtypes = [ctypes.c_void_p]
         self._k32.LocalFree.restype = ctypes.c_void_p
+        self._k32.GetFileInformationByHandleEx.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        self._k32.GetFileInformationByHandleEx.restype = wintypes.BOOL
 
         dacl = ctypes.c_void_p()
         sd = ctypes.c_void_p()
@@ -641,19 +735,35 @@ class _Win32ExclusiveFileHandle:
             if sd.value:
                 self._k32.LocalFree(sd)
 
-        preserved = source.attributes & _PRESERVED_ATTR_MASK
-        if preserved:
-            binfo = _FILE_BASIC_INFO()
-            binfo.FileAttributes = preserved
-            ok = self._k32.SetFileInformationByHandle(
-                self._handle,
-                _FILE_BASIC_INFO_CLASS,
-                ctypes.byref(binfo),
-                ctypes.sizeof(binfo),
+        src_basic = _FILE_BASIC_INFO()
+        if not self._k32.GetFileInformationByHandleEx(
+            source._handle,
+            _FILE_BASIC_INFO_CLASS,
+            ctypes.byref(src_basic),
+            ctypes.sizeof(src_basic),
+        ):
+            err = ctypes.get_last_error()
+            raise ExecutionError(
+                "metadata_read_failed",
+                f"Could not read source basic metadata (error {err}).",
             )
-            if not ok:
-                err = ctypes.get_last_error()
-                raise ExecutionError("metadata_attrs_failed", f"Could not preserve file attributes (error {err}).")
+
+        dst_basic = _FILE_BASIC_INFO()
+        dst_basic.CreationTime = src_basic.CreationTime
+        dst_basic.LastWriteTime = src_basic.LastWriteTime
+        dst_basic.FileAttributes = source.attributes & _PRESERVED_ATTR_MASK
+        ok = self._k32.SetFileInformationByHandle(
+            self._handle,
+            _FILE_BASIC_INFO_CLASS,
+            ctypes.byref(dst_basic),
+            ctypes.sizeof(dst_basic),
+        )
+        if not ok:
+            err = ctypes.get_last_error()
+            raise ExecutionError(
+                "metadata_attrs_failed",
+                f"Could not preserve file attributes and timestamps (error {err}).",
+            )
 
     def rename_to(self, dest_path: Path, *, replace_if_exists: bool = False) -> None:
         if self._handle is None:
@@ -984,6 +1094,8 @@ class WorkspaceExecutionService:
         computed_proposed_hash: str,
         staging_name: str,
         expected_staging_identity: FileIdentity,
+        expected_backup_name: str | None = None,
+        expected_target_identity: FileIdentity | None = None,
     ) -> None:
         if is_emergency_stop_active_in_tx(db):
             raise EmergencyStopActiveError(
@@ -1080,6 +1192,8 @@ class WorkspaceExecutionService:
             or rec.proposed_sha256 != computed_proposed_hash
             or rec.staging_name != staging_name
             or rec.staging_identity != expected_staging_identity
+            or (expected_backup_name is not None and rec.backup_name != expected_backup_name)
+            or (expected_target_identity is not None and rec.target_identity != expected_target_identity)
         ):
             raise ExecutionVerificationError(
                 "journal_binding_mismatch",
@@ -1373,14 +1487,14 @@ class WorkspaceExecutionService:
                         )
 
                     if operation == "modify":
-                        # Check for alternate data streams before touching target (fail closed).
-                        if _file_has_alternate_data_streams(final_target):
-                            raise ExecutionError(
-                                "target_has_ads",
-                                "Target file has alternate data streams; refusing to replace without ADS preservation.",
-                            )
                         # Exclusively lock target file (dwShareMode=0: NO read/write/delete/rename!).
                         with _Win32ExclusiveFileHandle(final_target, MAX_SINGLE_FILE_BYTES) as target_handle:
+                            # Handle-bound ADS check on the exact locked target handle (no path race!).
+                            if target_handle.has_alternate_data_streams():
+                                raise ExecutionError(
+                                    "target_has_ads",
+                                    "Target file has alternate data streams; refusing to replace without ADS preservation.",
+                                )
                             if not base_sha256 or not secrets.compare_digest(
                                 target_handle.sha256, base_sha256
                             ):
@@ -1390,7 +1504,7 @@ class WorkspaceExecutionService:
                                     "target_identity_unavailable",
                                     "Could not determine target file NTFS identity.",
                                 )
-                            # Preserve NTFS DACL and basic file attributes onto the exclusive staging handle.
+                            # Preserve NTFS DACL, attributes, and creation/last-write timestamps.
                             stage_handle.copy_metadata_from(target_handle)
 
                             # Durably persist backup_name & original target NTFS identity BEFORE first rename!
@@ -1414,6 +1528,27 @@ class WorkspaceExecutionService:
                             )
                             db.execute("COMMIT")
                             db.execute("BEGIN IMMEDIATE")
+
+                            # Re-run FULL safety & emergency-stop revalidation after reacquiring tx!
+                            self._revalidate_db_state_in_tx(
+                                db,
+                                execution_id=execution_id,
+                                approval_id=approval_id,
+                                expected_digest=expected_digest,
+                                workspace_id=workspace_id,
+                                expected_canonical_root=expected_canonical_root,
+                                expected_normalized_key=expected_normalized_key,
+                                proposal_id=proposal_id,
+                                change_index=change_index,
+                                canonical_rel=canonical_rel,
+                                operation=operation,
+                                base_sha256=base_sha256,
+                                computed_proposed_hash=computed_proposed_hash,
+                                staging_name=staging_name,
+                                expected_staging_identity=staging_identity,
+                                expected_backup_name=backup_name,
+                                expected_target_identity=target_handle.identity,
+                            )
 
                             phase = "applying"
                             # NOTE: Two-rename exclusive-handle swap is crash-consistent (NOT a single
@@ -1672,17 +1807,66 @@ class WorkspaceExecutionService:
                 continue
 
             parent_dir = target_path.parent
-            exists = os.path.lexists(target_path)
+            # Hold workspace ancestor directory handles (no FILE_SHARE_DELETE) across
+            # ALL recovery classification and filesystem operations.
+            try:
+                dir_lease_ctx = _Win32DirLeaseSet(root_path, rec.relative_path) if os.name == "nt" else None
+                if dir_lease_ctx is not None:
+                    dir_lease_ctx.__enter__()
+            except WorkspacePathError:
+                recovered.append(
+                    self._record_terminal_state(
+                        rec.execution_id,
+                        state="recovery_required",
+                        reason_code="directory_lock_failed",
+                        event_type=AuditEventType.WORKSPACE_CHANGE_FAILED,
+                        principal_id="system_recovery",
+                        session_id="startup",
+                        approval_id=rec.approval_id,
+                        tool_name=rec.tool_name,
+                        tool_version=rec.tool_version,
+                        action_digest=rec.action_digest,
+                        now_str=now_str,
+                        clear_staging=False,
+                    )
+                )
+                continue
 
-            if exists:
+            try:
+                target_exists = False
+                current_hash = ""
+                target_id: FileIdentity | None = None
                 try:
-                    if _is_reparse_point(target_path):
-                        raise WorkspacePathError("Reparse point detected.")
-                    st = os.lstat(target_path)
-                    if not stat.S_ISREG(st.st_mode):
-                        raise WorkspacePathError("Not a regular file.")
-                    current_hash = _sha256_bytes(_read_bounded_bytes(target_path, MAX_NEW_FILE_BYTES))
-                except (WorkspaceError, OSError, ProposalValidationError):
+                    if os.name == "nt":
+                        with _Win32ExclusiveFileHandle(target_path, MAX_NEW_FILE_BYTES) as th:
+                            target_exists = True
+                            current_hash = th.sha256
+                            target_id = th.identity
+                    else:
+                        if os.path.lexists(target_path):
+                            raise ExecutionError("unsupported_platform", "Recovery requires Windows handles.")
+                except ExecutionConflictError:
+                    # Distinguish absent file (Win32 error 2/3) from locked/unsafe file.
+                    if os.path.lexists(target_path):
+                        recovered.append(
+                            self._record_terminal_state(
+                                rec.execution_id,
+                                state="recovery_required",
+                                reason_code="target_locked_or_unavailable",
+                                event_type=AuditEventType.WORKSPACE_CHANGE_FAILED,
+                                principal_id="system_recovery",
+                                session_id="startup",
+                                approval_id=rec.approval_id,
+                                tool_name=rec.tool_name,
+                                tool_version=rec.tool_version,
+                                action_digest=rec.action_digest,
+                                now_str=now_str,
+                                clear_staging=False,
+                            )
+                        )
+                        continue
+                    target_exists = False
+                except (WorkspaceError, OSError, ExecutionError, ProposalValidationError):
                     recovered.append(
                         self._record_terminal_state(
                             rec.execution_id,
@@ -1701,24 +1885,99 @@ class WorkspaceExecutionService:
                     )
                     continue
 
-                if secrets.compare_digest(current_hash, rec.proposed_sha256):
-                    # Case C: Staged file installed; verify backup (if present) and staging cleanup.
-                    backup_ok = _safe_remove_verified_backup(
-                        parent_dir,
-                        rec.backup_name,
-                        rec.execution_id,
-                        rec.base_sha256,
-                        rec.target_identity,
-                    ) if rec.backup_name is not None else not os.path.lexists(
-                        parent_dir / _make_backup_name(rec.execution_id)
-                    ) if _EXECUTION_ID_RE.match(rec.execution_id) else False
-                    if not backup_ok:
+                if target_exists:
+                    if secrets.compare_digest(current_hash, rec.proposed_sha256):
+                        # Case C: Require EXACT persisted staging identity at the target handle!
+                        # Never mark applied or delete backup based on content hash alone.
+                        if (
+                            rec.operation == "modify"
+                            and (rec.staging_identity is None or target_id != rec.staging_identity)
+                        ):
+                            recovered.append(
+                                self._record_terminal_state(
+                                    rec.execution_id,
+                                    state="recovery_required",
+                                    reason_code="target_identity_mismatch",
+                                    event_type=AuditEventType.WORKSPACE_CHANGE_FAILED,
+                                    principal_id="system_recovery",
+                                    session_id="startup",
+                                    approval_id=rec.approval_id,
+                                    tool_name=rec.tool_name,
+                                    tool_version=rec.tool_version,
+                                    action_digest=rec.action_digest,
+                                    now_str=now_str,
+                                    clear_staging=False,
+                                )
+                            )
+                            continue
+                        if (
+                            rec.operation == "create"
+                            and (rec.staging_identity is None or target_id != rec.staging_identity)
+                        ):
+                            recovered.append(
+                                self._record_terminal_state(
+                                    rec.execution_id,
+                                    state="recovery_required",
+                                    reason_code="target_identity_mismatch",
+                                    event_type=AuditEventType.WORKSPACE_CHANGE_FAILED,
+                                    principal_id="system_recovery",
+                                    session_id="startup",
+                                    approval_id=rec.approval_id,
+                                    tool_name=rec.tool_name,
+                                    tool_version=rec.tool_version,
+                                    action_digest=rec.action_digest,
+                                    now_str=now_str,
+                                    clear_staging=False,
+                                )
+                            )
+                            continue
+
+                        # Verify backup (if present) and staging cleanup via exact handles.
+                        backup_ok = _safe_remove_verified_backup(
+                            parent_dir,
+                            rec.backup_name,
+                            rec.execution_id,
+                            rec.base_sha256,
+                            rec.target_identity,
+                        ) if rec.backup_name is not None else not os.path.lexists(
+                            parent_dir / _make_backup_name(rec.execution_id)
+                        ) if _EXECUTION_ID_RE.match(rec.execution_id) else False
+                        if not backup_ok:
+                            recovered.append(
+                                self._record_terminal_state(
+                                    rec.execution_id,
+                                    state="recovery_required",
+                                    reason_code="backup_unverified_preserved",
+                                    event_type=AuditEventType.WORKSPACE_CHANGE_FAILED,
+                                    principal_id="system_recovery",
+                                    session_id="startup",
+                                    approval_id=rec.approval_id,
+                                    tool_name=rec.tool_name,
+                                    tool_version=rec.tool_version,
+                                    action_digest=rec.action_digest,
+                                    now_str=now_str,
+                                    clear_staging=False,
+                                )
+                            )
+                            continue
+
+                        cleaned = _safe_remove_verified_staging(
+                            parent_dir,
+                            rec.staging_name,
+                            rec.execution_id,
+                            rec.proposed_sha256,
+                            rec.staging_identity,
+                        )
                         recovered.append(
                             self._record_terminal_state(
                                 rec.execution_id,
-                                state="recovery_required",
-                                reason_code="backup_unverified_preserved",
-                                event_type=AuditEventType.WORKSPACE_CHANGE_FAILED,
+                                state="applied" if cleaned else "recovery_required",
+                                reason_code="recovered_applied" if cleaned else "staging_unverified_preserved",
+                                event_type=(
+                                    AuditEventType.WORKSPACE_CHANGE_RECOVERED
+                                    if cleaned
+                                    else AuditEventType.WORKSPACE_CHANGE_FAILED
+                                ),
                                 principal_id="system_recovery",
                                 session_id="startup",
                                 approval_id=rec.approval_id,
@@ -1726,161 +1985,35 @@ class WorkspaceExecutionService:
                                 tool_version=rec.tool_version,
                                 action_digest=rec.action_digest,
                                 now_str=now_str,
-                                clear_staging=False,
+                                clear_staging=cleaned,
                             )
                         )
-                        continue
-
-                    cleaned = _safe_remove_verified_staging(
-                        parent_dir,
-                        rec.staging_name,
-                        rec.execution_id,
-                        rec.proposed_sha256,
-                        rec.staging_identity,
-                    )
-                    recovered.append(
-                        self._record_terminal_state(
-                            rec.execution_id,
-                            state="applied" if cleaned else "recovery_required",
-                            reason_code="recovered_applied" if cleaned else "staging_unverified_preserved",
-                            event_type=(
-                                AuditEventType.WORKSPACE_CHANGE_RECOVERED
-                                if cleaned
-                                else AuditEventType.WORKSPACE_CHANGE_FAILED
-                            ),
-                            principal_id="system_recovery",
-                            session_id="startup",
-                            approval_id=rec.approval_id,
-                            tool_name=rec.tool_name,
-                            tool_version=rec.tool_version,
-                            action_digest=rec.action_digest,
-                            now_str=now_str,
-                            clear_staging=cleaned,
-                        )
-                    )
-                elif rec.operation == "modify" and rec.base_sha256 and secrets.compare_digest(
-                    current_hash, rec.base_sha256
-                ):
-                    # Case A: Original target intact; refuse to delete unexpected backup.
-                    expected_bname = _make_backup_name(rec.execution_id) if _EXECUTION_ID_RE.match(rec.execution_id) else None
-                    if (rec.backup_name and os.path.lexists(parent_dir / rec.backup_name)) or (
-                        expected_bname and os.path.lexists(parent_dir / expected_bname)
+                    elif rec.operation == "modify" and rec.base_sha256 and secrets.compare_digest(
+                        current_hash, rec.base_sha256
                     ):
-                        recovered.append(
-                            self._record_terminal_state(
-                                rec.execution_id,
-                                state="recovery_required",
-                                reason_code="unexpected_backup_artifact",
-                                event_type=AuditEventType.WORKSPACE_CHANGE_FAILED,
-                                principal_id="system_recovery",
-                                session_id="startup",
-                                approval_id=rec.approval_id,
-                                tool_name=rec.tool_name,
-                                tool_version=rec.tool_version,
-                                action_digest=rec.action_digest,
-                                now_str=now_str,
-                                clear_staging=False,
+                        # Case A: Original target intact; refuse to delete unexpected backup.
+                        expected_bname = _make_backup_name(rec.execution_id) if _EXECUTION_ID_RE.match(rec.execution_id) else None
+                        if (rec.backup_name and os.path.lexists(parent_dir / rec.backup_name)) or (
+                            expected_bname and os.path.lexists(parent_dir / expected_bname)
+                        ):
+                            recovered.append(
+                                self._record_terminal_state(
+                                    rec.execution_id,
+                                    state="recovery_required",
+                                    reason_code="unexpected_backup_artifact",
+                                    event_type=AuditEventType.WORKSPACE_CHANGE_FAILED,
+                                    principal_id="system_recovery",
+                                    session_id="startup",
+                                    approval_id=rec.approval_id,
+                                    tool_name=rec.tool_name,
+                                    tool_version=rec.tool_version,
+                                    action_digest=rec.action_digest,
+                                    now_str=now_str,
+                                    clear_staging=False,
+                                )
                             )
-                        )
-                        continue
+                            continue
 
-                    cleaned = _safe_remove_verified_staging(
-                        parent_dir,
-                        rec.staging_name,
-                        rec.execution_id,
-                        rec.proposed_sha256,
-                        rec.staging_identity,
-                    )
-                    recovered.append(
-                        self._record_terminal_state(
-                            rec.execution_id,
-                            state="interrupted" if cleaned else "recovery_required",
-                            reason_code="interrupted_base_intact" if cleaned else "staging_unverified_preserved",
-                            event_type=(
-                                AuditEventType.WORKSPACE_CHANGE_INTERRUPTED
-                                if cleaned
-                                else AuditEventType.WORKSPACE_CHANGE_FAILED
-                            ),
-                            principal_id="system_recovery",
-                            session_id="startup",
-                            approval_id=rec.approval_id,
-                            tool_name=rec.tool_name,
-                            tool_version=rec.tool_version,
-                            action_digest=rec.action_digest,
-                            now_str=now_str,
-                            clear_staging=cleaned,
-                        )
-                    )
-                else:
-                    # Case D: Unexpected target content; preserve everything.
-                    recovered.append(
-                        self._record_terminal_state(
-                            rec.execution_id,
-                            state="conflict",
-                            reason_code="unexpected_target_content",
-                            event_type=AuditEventType.WORKSPACE_CHANGE_FAILED,
-                            principal_id="system_recovery",
-                            session_id="startup",
-                            approval_id=rec.approval_id,
-                            tool_name=rec.tool_name,
-                            tool_version=rec.tool_version,
-                            action_digest=rec.action_digest,
-                            now_str=now_str,
-                            clear_staging=False,
-                        )
-                    )
-            else:
-                if rec.operation == "create":
-                    cleaned = _safe_remove_verified_staging(
-                        parent_dir,
-                        rec.staging_name,
-                        rec.execution_id,
-                        rec.proposed_sha256,
-                        rec.staging_identity,
-                    )
-                    recovered.append(
-                        self._record_terminal_state(
-                            rec.execution_id,
-                            state="interrupted" if cleaned else "recovery_required",
-                            reason_code="interrupted_create_absent" if cleaned else "staging_unverified_preserved",
-                            event_type=(
-                                AuditEventType.WORKSPACE_CHANGE_INTERRUPTED
-                                if cleaned
-                                else AuditEventType.WORKSPACE_CHANGE_FAILED
-                            ),
-                            principal_id="system_recovery",
-                            session_id="startup",
-                            approval_id=rec.approval_id,
-                            tool_name=rec.tool_name,
-                            tool_version=rec.tool_version,
-                            action_digest=rec.action_digest,
-                            now_str=now_str,
-                            clear_staging=cleaned,
-                        )
-                    )
-                else:
-                    # Case B: Modify target missing — restore verified backup if identity & hash match!
-                    restored = False
-                    if (
-                        os.name == "nt"
-                        and _is_valid_backup_name_for_execution(rec.backup_name, rec.execution_id)
-                        and rec.target_identity is not None
-                        and rec.base_sha256 is not None
-                    ):
-                        assert rec.backup_name is not None
-                        backup_path = parent_dir / rec.backup_name
-                        if os.path.lexists(backup_path):
-                            try:
-                                with _Win32ExclusiveFileHandle(backup_path, MAX_SINGLE_FILE_BYTES) as bh:
-                                    if bh.identity == rec.target_identity and secrets.compare_digest(
-                                        bh.sha256, rec.base_sha256
-                                    ):
-                                        bh.rename_to(target_path, replace_if_exists=False)
-                                        restored = True
-                            except (OSError, WorkspaceError, ExecutionError, ProposalValidationError):
-                                restored = False
-
-                    if restored:
                         cleaned = _safe_remove_verified_staging(
                             parent_dir,
                             rec.staging_name,
@@ -1892,7 +2025,7 @@ class WorkspaceExecutionService:
                             self._record_terminal_state(
                                 rec.execution_id,
                                 state="interrupted" if cleaned else "recovery_required",
-                                reason_code="restored_from_backup" if cleaned else "staging_unverified_preserved",
+                                reason_code="interrupted_base_intact" if cleaned else "staging_unverified_preserved",
                                 event_type=(
                                     AuditEventType.WORKSPACE_CHANGE_INTERRUPTED
                                     if cleaned
@@ -1909,11 +2042,12 @@ class WorkspaceExecutionService:
                             )
                         )
                     else:
+                        # Case D: Unexpected target content; preserve everything.
                         recovered.append(
                             self._record_terminal_state(
                                 rec.execution_id,
                                 state="conflict",
-                                reason_code="modify_target_missing",
+                                reason_code="unexpected_target_content",
                                 event_type=AuditEventType.WORKSPACE_CHANGE_FAILED,
                                 principal_id="system_recovery",
                                 session_id="startup",
@@ -1925,5 +2059,104 @@ class WorkspaceExecutionService:
                                 clear_staging=False,
                             )
                         )
+                else:
+                    if rec.operation == "create":
+                        cleaned = _safe_remove_verified_staging(
+                            parent_dir,
+                            rec.staging_name,
+                            rec.execution_id,
+                            rec.proposed_sha256,
+                            rec.staging_identity,
+                        )
+                        recovered.append(
+                            self._record_terminal_state(
+                                rec.execution_id,
+                                state="interrupted" if cleaned else "recovery_required",
+                                reason_code="interrupted_create_absent" if cleaned else "staging_unverified_preserved",
+                                event_type=(
+                                    AuditEventType.WORKSPACE_CHANGE_INTERRUPTED
+                                    if cleaned
+                                    else AuditEventType.WORKSPACE_CHANGE_FAILED
+                                ),
+                                principal_id="system_recovery",
+                                session_id="startup",
+                                approval_id=rec.approval_id,
+                                tool_name=rec.tool_name,
+                                tool_version=rec.tool_version,
+                                action_digest=rec.action_digest,
+                                now_str=now_str,
+                                clear_staging=cleaned,
+                            )
+                        )
+                    else:
+                        # Case B: Modify target missing — restore verified backup if identity & hash match!
+                        restored = False
+                        if (
+                            os.name == "nt"
+                            and _is_valid_backup_name_for_execution(rec.backup_name, rec.execution_id)
+                            and rec.target_identity is not None
+                            and rec.base_sha256 is not None
+                        ):
+                            assert rec.backup_name is not None
+                            backup_path = parent_dir / rec.backup_name
+                            if os.path.lexists(backup_path):
+                                try:
+                                    with _Win32ExclusiveFileHandle(backup_path, MAX_SINGLE_FILE_BYTES) as bh:
+                                        if bh.identity == rec.target_identity and secrets.compare_digest(
+                                            bh.sha256, rec.base_sha256
+                                        ):
+                                            bh.rename_to(target_path, replace_if_exists=False)
+                                            restored = True
+                                except (OSError, WorkspaceError, ExecutionError, ProposalValidationError):
+                                    restored = False
+
+                        if restored:
+                            cleaned = _safe_remove_verified_staging(
+                                parent_dir,
+                                rec.staging_name,
+                                rec.execution_id,
+                                rec.proposed_sha256,
+                                rec.staging_identity,
+                            )
+                            recovered.append(
+                                self._record_terminal_state(
+                                    rec.execution_id,
+                                    state="interrupted" if cleaned else "recovery_required",
+                                    reason_code="restored_from_backup" if cleaned else "staging_unverified_preserved",
+                                    event_type=(
+                                        AuditEventType.WORKSPACE_CHANGE_INTERRUPTED
+                                        if cleaned
+                                        else AuditEventType.WORKSPACE_CHANGE_FAILED
+                                    ),
+                                    principal_id="system_recovery",
+                                    session_id="startup",
+                                    approval_id=rec.approval_id,
+                                    tool_name=rec.tool_name,
+                                    tool_version=rec.tool_version,
+                                    action_digest=rec.action_digest,
+                                    now_str=now_str,
+                                    clear_staging=cleaned,
+                                )
+                            )
+                        else:
+                            recovered.append(
+                                self._record_terminal_state(
+                                    rec.execution_id,
+                                    state="conflict",
+                                    reason_code="modify_target_missing",
+                                    event_type=AuditEventType.WORKSPACE_CHANGE_FAILED,
+                                    principal_id="system_recovery",
+                                    session_id="startup",
+                                    approval_id=rec.approval_id,
+                                    tool_name=rec.tool_name,
+                                    tool_version=rec.tool_version,
+                                    action_digest=rec.action_digest,
+                                    now_str=now_str,
+                                    clear_staging=False,
+                                )
+                            )
+            finally:
+                if dir_lease_ctx is not None:
+                    dir_lease_ctx.__exit__(None, None, None)
 
         return tuple(recovered)
