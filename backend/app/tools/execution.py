@@ -1832,16 +1832,19 @@ class WorkspaceExecutionService:
                 )
                 continue
 
+            target_handle: _Win32ExclusiveFileHandle | None = None
             try:
                 target_exists = False
                 current_hash = ""
                 target_id: FileIdentity | None = None
                 try:
                     if os.name == "nt":
-                        with _Win32ExclusiveFileHandle(target_path, MAX_NEW_FILE_BYTES) as th:
-                            target_exists = True
-                            current_hash = th.sha256
-                            target_id = th.identity
+                        th = _Win32ExclusiveFileHandle(target_path, MAX_NEW_FILE_BYTES)
+                        th.__enter__()
+                        target_handle = th
+                        target_exists = True
+                        current_hash = th.sha256
+                        target_id = th.identity
                     else:
                         if os.path.lexists(target_path):
                             raise ExecutionError("unsupported_platform", "Recovery requires Windows handles.")
@@ -1887,31 +1890,10 @@ class WorkspaceExecutionService:
 
                 if target_exists:
                     if secrets.compare_digest(current_hash, rec.proposed_sha256):
-                        # Case C: Require EXACT persisted staging identity at the target handle!
-                        # Never mark applied or delete backup based on content hash alone.
+                        # Case C: Keep `target_handle` exclusively locked throughout verification,
+                        # backup deletion, staging cleanup, and final DB recording!
                         if (
-                            rec.operation == "modify"
-                            and (rec.staging_identity is None or target_id != rec.staging_identity)
-                        ):
-                            recovered.append(
-                                self._record_terminal_state(
-                                    rec.execution_id,
-                                    state="recovery_required",
-                                    reason_code="target_identity_mismatch",
-                                    event_type=AuditEventType.WORKSPACE_CHANGE_FAILED,
-                                    principal_id="system_recovery",
-                                    session_id="startup",
-                                    approval_id=rec.approval_id,
-                                    tool_name=rec.tool_name,
-                                    tool_version=rec.tool_version,
-                                    action_digest=rec.action_digest,
-                                    now_str=now_str,
-                                    clear_staging=False,
-                                )
-                            )
-                            continue
-                        if (
-                            rec.operation == "create"
+                            rec.operation in ("modify", "create")
                             and (rec.staging_identity is None or target_id != rec.staging_identity)
                         ):
                             recovered.append(
@@ -1932,7 +1914,8 @@ class WorkspaceExecutionService:
                             )
                             continue
 
-                        # Verify backup (if present) and staging cleanup via exact handles.
+                        # Verify backup (if present) and delete its exact handle while
+                        # target_handle remains open and exclusively locked.
                         backup_ok = _safe_remove_verified_backup(
                             parent_dir,
                             rec.backup_name,
@@ -1961,6 +1944,7 @@ class WorkspaceExecutionService:
                             )
                             continue
 
+                        # Staging should be absent if installed; clean only if verified.
                         cleaned = _safe_remove_verified_staging(
                             parent_dir,
                             rec.staging_name,
@@ -1991,7 +1975,8 @@ class WorkspaceExecutionService:
                     elif rec.operation == "modify" and rec.base_sha256 and secrets.compare_digest(
                         current_hash, rec.base_sha256
                     ):
-                        # Case A: Original target intact; refuse to delete unexpected backup.
+                        # Case A: Keep `target_handle` exclusively locked throughout backup check,
+                        # staging cleanup, and DB recording.
                         expected_bname = _make_backup_name(rec.execution_id) if _EXECUTION_ID_RE.match(rec.execution_id) else None
                         if (rec.backup_name and os.path.lexists(parent_dir / rec.backup_name)) or (
                             expected_bname and os.path.lexists(parent_dir / expected_bname)
@@ -2089,8 +2074,11 @@ class WorkspaceExecutionService:
                             )
                         )
                     else:
-                        # Case B: Modify target missing — restore verified backup if identity & hash match!
+                        # Case B: Modify target missing — restore verified backup if identity & hash match.
+                        # Every failed restoration outcome records `recovery_required` (never ordinary `conflict`)
+                        # and preserves all backup/staging identity fields.
                         restored = False
+                        failure_reason = "backup_missing"
                         if (
                             os.name == "nt"
                             and _is_valid_backup_name_for_execution(rec.backup_name, rec.execution_id)
@@ -2102,13 +2090,21 @@ class WorkspaceExecutionService:
                             if os.path.lexists(backup_path):
                                 try:
                                     with _Win32ExclusiveFileHandle(backup_path, MAX_SINGLE_FILE_BYTES) as bh:
-                                        if bh.identity == rec.target_identity and secrets.compare_digest(
+                                        if bh.identity != rec.target_identity or not secrets.compare_digest(
                                             bh.sha256, rec.base_sha256
                                         ):
+                                            failure_reason = "backup_unverified_preserved"
+                                        else:
                                             bh.rename_to(target_path, replace_if_exists=False)
                                             restored = True
+                                except FileExistsError:
+                                    failure_reason = "restore_target_collision"
+                                except ExecutionConflictError:
+                                    failure_reason = "backup_locked_or_unavailable"
                                 except (OSError, WorkspaceError, ExecutionError, ProposalValidationError):
-                                    restored = False
+                                    failure_reason = "restore_failed"
+                        elif rec.target_identity is None or rec.backup_name is None:
+                            failure_reason = "backup_unverified_preserved"
 
                         if restored:
                             cleaned = _safe_remove_verified_staging(
@@ -2142,8 +2138,8 @@ class WorkspaceExecutionService:
                             recovered.append(
                                 self._record_terminal_state(
                                     rec.execution_id,
-                                    state="conflict",
-                                    reason_code="modify_target_missing",
+                                    state="recovery_required",
+                                    reason_code=failure_reason,
                                     event_type=AuditEventType.WORKSPACE_CHANGE_FAILED,
                                     principal_id="system_recovery",
                                     session_id="startup",
@@ -2156,6 +2152,8 @@ class WorkspaceExecutionService:
                                 )
                             )
             finally:
+                if target_handle is not None:
+                    target_handle.close()
                 if dir_lease_ctx is not None:
                     dir_lease_ctx.__exit__(None, None, None)
 
