@@ -345,6 +345,24 @@ def _apply_emergency_stop_and_audit_v5(db: sqlite3.Connection) -> None:
     )
 
 
+def _apply_workspaces_table(db: sqlite3.Connection) -> None:
+    """Migration 6: add persistent allowlist table for read-only workspaces."""
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS workspaces (
+            workspace_id TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            canonical_path TEXT NOT NULL,
+            normalized_key TEXT NOT NULL UNIQUE,
+            enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+            created_at TEXT NOT NULL
+        )"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_workspaces_enabled_created_at
+        ON workspaces (enabled, created_at DESC)"""
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         version=1,
@@ -370,6 +388,11 @@ MIGRATIONS: tuple[Migration, ...] = (
         version=5,
         name="add_emergency_stop_and_extend_audit_types",
         apply=_apply_emergency_stop_and_audit_v5,
+    ),
+    Migration(
+        version=6,
+        name="add_workspaces_table",
+        apply=_apply_workspaces_table,
     ),
 )
 

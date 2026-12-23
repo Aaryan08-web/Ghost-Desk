@@ -69,6 +69,12 @@ from app.tools import (
     MAX_APPROVAL_TTL_SECONDS,
     PolicyContext,
     PolicyRules,
+    WorkspaceDisabledError,
+    WorkspaceDuplicateError,
+    WorkspaceNotFoundError,
+    WorkspacePathError,
+    WorkspacePreviewError,
+    WorkspaceService,
     build_default_registry,
 )
 
@@ -1057,3 +1063,109 @@ async def clear_emergency_stop(request: ClearEmergencyStopRequest):
             detail={"reason_code": "safety_state_unavailable", "message": str(exc)},
         ) from exc
     return result.to_public_dict()
+
+
+class AddWorkspaceRequest(BaseModel):
+    """Strict request body for adding an approved read-only workspace root."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1, max_length=1024)
+    display_name: str | None = Field(default=None, max_length=80)
+
+
+class UpdateWorkspaceRequest(BaseModel):
+    """Strict request body for enabling or disabling a workspace allowlist entry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+
+
+def get_workspace_service() -> WorkspaceService:
+    """Return the read-only WorkspaceService backed by the configured SQLite DB."""
+    return WorkspaceService()
+
+
+@router.get("/workspaces")
+async def list_workspaces():
+    service = get_workspace_service()
+    return [ws.to_public_dict() for ws in service.list_workspaces()]
+
+
+@router.post("/workspaces", status_code=status.HTTP_201_CREATED)
+async def add_workspace(request: AddWorkspaceRequest):
+    service = get_workspace_service()
+    try:
+        record = service.add_workspace(request.path, display_name=request.display_name)
+    except WorkspaceDuplicateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except WorkspacePathError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return record.to_public_dict()
+
+
+@router.patch("/workspaces/{workspace_id}")
+async def update_workspace(workspace_id: str, request: UpdateWorkspaceRequest):
+    service = get_workspace_service()
+    try:
+        record = service.set_enabled(workspace_id, request.enabled)
+    except WorkspaceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Workspace not found.") from exc
+    return record.to_public_dict()
+
+
+@router.delete("/workspaces/{workspace_id}")
+async def remove_workspace(workspace_id: str):
+    service = get_workspace_service()
+    removed = service.remove_workspace(workspace_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Workspace not found.")
+    return {"deleted": True, "workspace_id": workspace_id}
+
+
+@router.get("/workspaces/{workspace_id}/list")
+async def list_workspace_directory(workspace_id: str, path: str = ""):
+    service = get_workspace_service()
+    try:
+        listing = service.list_directory(workspace_id, path)
+    except WorkspaceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Workspace not found.") from exc
+    except WorkspaceDisabledError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except WorkspacePathError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return listing.to_public_dict()
+
+
+@router.get("/workspaces/{workspace_id}/metadata")
+async def get_workspace_metadata(workspace_id: str, path: str = ""):
+    service = get_workspace_service()
+    try:
+        meta = service.get_metadata(workspace_id, path)
+    except WorkspaceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Workspace not found.") from exc
+    except WorkspaceDisabledError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except WorkspacePathError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return meta.to_public_dict()
+
+
+@router.get("/workspaces/{workspace_id}/preview")
+async def preview_workspace_file(workspace_id: str, path: str):
+    service = get_workspace_service()
+    try:
+        preview = service.preview_file(workspace_id, path)
+    except WorkspaceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Workspace not found.") from exc
+    except WorkspaceDisabledError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except WorkspacePathError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except WorkspacePreviewError as exc:
+        raise HTTPException(
+            status_code=415 if exc.reason_code in ("binary_file", "unsupported_type", "invalid_encoding") else 403,
+            detail={"reason_code": exc.reason_code, "message": str(exc)},
+        ) from exc
+    return preview.to_public_dict()

@@ -6,6 +6,7 @@ import {
   BrainCircuit,
   Check,
   Cpu,
+  FolderOpen,
   Globe2,
   MessageSquare,
   Mic,
@@ -24,6 +25,7 @@ import { ApprovalsView, type EmergencyStopState } from './ApprovalsView'
 import { AuditView } from './AuditView'
 import { MarkdownMessage } from './MarkdownMessage'
 import { SettingsView, type SettingsSnapshot } from './SettingsView'
+import { WorkspaceView } from './WorkspaceView'
 import { parseSseStream } from './streaming'
 
 const API = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000/api'
@@ -81,7 +83,7 @@ function apiFetch(path: string, token: string, init?: RequestInit): Promise<Resp
 
 export default function App() {
   const [messages, setMessages] = useState<Message[]>([WELCOME_MESSAGE])
-  const [activeView, setActiveView] = useState<'assistant' | 'approvals' | 'audit' | 'settings'>('assistant')
+  const [activeView, setActiveView] = useState<'assistant' | 'workspace' | 'approvals' | 'audit' | 'settings'>('assistant')
   const [text, setText] = useState('')
   const [provider, setProvider] = useState<'local' | 'cloud'>('local')
   const [conversationId, setConversationId] = useState<string>()
@@ -843,6 +845,14 @@ export default function App() {
       </button>
       <button
         type="button"
+        className={`nav navBtn${activeView === 'workspace' ? ' active' : ''}`}
+        onClick={() => setActiveView('workspace')}
+        aria-current={activeView === 'workspace' ? 'page' : undefined}
+      >
+        <FolderOpen size={17}/> Workspace
+      </button>
+      <button
+        type="button"
         className={`nav navBtn${activeView === 'approvals' ? ' active' : ''}`}
         onClick={() => setActiveView('approvals')}
         aria-current={activeView === 'approvals' ? 'page' : undefined}
@@ -1050,6 +1060,11 @@ export default function App() {
           onSettingsUpdated={handleSettingsUpdated}
           onRetryConnection={() => { void retryConnection() }}
           onRetryConfiguration={retryConfiguration}
+        />
+      ) : activeView === 'workspace' ? (
+        <WorkspaceView
+          apiToken={getValidSession()?.api_token ?? null}
+          apiFetch={apiFetch}
         />
       ) : activeView === 'approvals' ? (
         <ApprovalsView

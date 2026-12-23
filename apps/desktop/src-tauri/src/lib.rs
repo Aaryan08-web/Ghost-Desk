@@ -60,6 +60,49 @@ fn retry_backend(
     launch_async(&state.0, handle, false)
 }
 
+#[tauri::command]
+async fn pick_workspace_directory() -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            use std::os::windows::process::CommandExt;
+            use std::process::Command;
+
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let script = concat!(
+                "Add-Type -AssemblyName System.Windows.Forms; ",
+                "$d = New-Object System.Windows.Forms.FolderBrowserDialog; ",
+                "$d.Description = 'Select a project directory for read-only GHOST inspection'; ",
+                "$d.ShowNewFolderButton = $false; ",
+                "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ",
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
+                "Write-Output $d.SelectedPath }"
+            );
+            let output = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Could not open folder picker: {e}"))?;
+            if !output.status.success() {
+                return Err("Folder picker exited unexpectedly.".to_string());
+            }
+            let selected = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if selected.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(selected))
+            }
+        })
+        .await
+        .map_err(|e| format!("Folder picker task failed: {e}"))?
+    }
+
+    #[cfg(not(windows))]
+    {
+        Err("Native directory picker is only implemented on Windows.".to_string())
+    }
+}
+
 pub fn run() {
     let runtime = Arc::new(BackendRuntime::new());
     let app = tauri::Builder::default()
@@ -68,7 +111,8 @@ pub fn run() {
             app_version,
             backend_status,
             backend_api_session,
-            retry_backend
+            retry_backend,
+            pick_workspace_directory
         ])
         .setup(|app| {
             let state = app.state::<BackendState>();

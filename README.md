@@ -274,6 +274,15 @@ GHOST's persistent, fail-closed emergency stop lives in `backend/app/tools/emerg
 - **Authenticated API & UI:** `GET /api/safety/emergency-stop`, `POST /api/safety/emergency-stop/activate`, and `POST /api/safety/emergency-stop/clear` (no generic `PATCH`). Manage the stop under **Approvals**; an unmistakable warning banner appears whenever active.
 - **Future executor contract (no execution yet):** every future tool dispatcher must check persisted emergency-stop state immediately before invoking an action. No model output, approval record, or frontend value may override an active stop.
 
+## Secure Workspace & Read-Only File Intelligence (M7.1)
+
+GHOST's read-only workspace allowlist and inspection service lives in `backend/app/tools/workspace.py`, backed by SQLite migration v6 (`workspaces` table with Windows case-insensitive `normalized_key` uniqueness).
+
+- **Allowlist management:** open **Workspace** in the desktop sidebar (`apps/desktop/src/WorkspaceView.tsx`) and click **Add Workspace** to choose a local folder via the native Windows directory picker (`pick_workspace_directory` Tauri command). Entire drive roots, UNC/device paths, files, and reparse points are rejected. Removing an entry deletes **only** the allowlist row — never any file or folder on disk.
+- **Filesystem security boundary:** all endpoints take `(workspace_id, relative_path)` and revalidate the approved root plus every path component with `os.lstat` on each request, blocking `..` traversal, absolute/drive-prefixed injection, symbolic links, Windows junctions, and reparse points. Errors are sanitized and never leak host paths.
+- **Conservative limits & exclusions:** max `200` entries per listing, max relative depth `12`, max preview file size `512 KiB`, max UTF-8 preview read `32 KiB`. Binary files and invalid UTF-8 are rejected cleanly. Sensitive files (`.env`, `.env.*` except templates like `.env.example`, private keys, credential stores, SQLite DBs) are excluded from previews. *Limitation:* the exclusion list is conservative and heuristic — it cannot guarantee detecting every secret placed inside an arbitrary text file.
+- **Untrusted content & read-only:** file previews are treated strictly as untrusted data, never executed, and never sent automatically to an LLM. No file editing, diffing, terminal, or execution capability exists in M7.1.
+
 ## Configure AI
 
 Copy `backend/.env.example` to `backend/.env` (created automatically by `scripts/install.ps1`) and adjust as needed:
