@@ -18,6 +18,7 @@ from app.core.database import initialize_database
 from app.main import app
 from app.tools import (
     WORKSPACE_APPLY_TOOL_NAME,
+    ApprovalDuplicateError,
     ApprovalService,
     ApprovalStatus,
     ApplyProposalChangeArgs,
@@ -215,8 +216,8 @@ def test_request_approval_binding_duplicates_staleness_and_no_writes(tmp_path: P
     assert args0["base_sha256"] == orig_hash
     assert args0["proposed_sha256"] == hashlib.sha256(b"print('v2')\n").hexdigest()
 
-    # Duplicate active approval for the same file change is rejected
-    with pytest.raises(ProposalStateError, match="already exists"):
+    # Duplicate active approval for the same file change is rejected atomically
+    with pytest.raises(ApprovalDuplicateError, match="already exists"):
         prop_svc.request_change_approval(
             proposal_id=prop.proposal_id,
             change_index=0,
@@ -347,3 +348,184 @@ def test_workspace_approval_api_auth_and_no_execution(tmp_path: Path) -> None:
             # Verify no apply/execute endpoint exists
             assert client.post(f"/api/workspaces/proposals/{prop.proposal_id}/apply", headers=_bearer()).status_code == 404
             assert _sha256(app_file) == orig_hash
+
+
+def test_m731_atomic_concurrent_duplicates_beyond_200_and_inactive_states(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timedelta, timezone
+    from app.core.database import connect
+
+    db_path = tmp_path / "m731-dup.db"
+    initialize_database(db_path)
+    root = tmp_path / "proj"
+    root.mkdir()
+    app_file = root / "app.py"
+    app_file.write_text("x = 1\n", encoding="utf-8", newline="\n")
+    orig_hash = _sha256(app_file)
+
+    ws_svc = WorkspaceService(db_path=db_path)
+    ws = ws_svc.add_workspace(str(root))
+    prop_svc = ProposalService(db_path=db_path, workspace_service=ws_svc)
+    approval_svc = ApprovalService(build_default_registry(), db_path=db_path)
+    audit_svc = AuditService(db_path=db_path)
+    settings = Settings(ghost_default_provider="local", ollama_model="qwen2.5:3b")
+
+    reply = _plan_json(
+        [{"path": "app.py", "operation": "modify", "explanation": "Edit", "proposed_content": "x = 2\n"}]
+    )
+    with patch("app.tools.proposals.ModelRouter.generate", new=AsyncMock(return_value=(reply, "local"))):
+        prop = asyncio.run(
+            prop_svc.generate_proposal(
+                workspace_id=ws.workspace_id,
+                objective="Edit x",
+                selected_files=["app.py"],
+                settings=settings,
+                provider="local",
+            )
+        )
+    prop_svc.accept_proposal(prop.proposal_id)
+
+    # 1. Two concurrent requests must yield strictly 1 success & 1 ApprovalDuplicateError
+    def _attempt(_: int):
+        try:
+            return ("ok", prop_svc.request_change_approval(
+                proposal_id=prop.proposal_id,
+                change_index=0,
+                approval_service=approval_svc,
+                context=_ctx(),
+            ))
+        except ApprovalDuplicateError:
+            return ("dup", None)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(_attempt, (1, 2)))
+    oks = [r[1] for r in results if r[0] == "ok"]
+    dups = [r for r in results if r[0] == "dup"]
+    assert len(oks) == 1 and len(dups) == 1
+    first = oks[0]
+    assert first is not None
+    assert len(audit_svc.list_events(event_type=AuditEventType.APPROVAL_REQUESTED)) == 1
+
+    # 2. Approved status still blocks duplicate
+    approval_svc.approve(first.approval_id)
+    with pytest.raises(ApprovalDuplicateError):
+        prop_svc.request_change_approval(
+            proposal_id=prop.proposal_id,
+            change_index=0,
+            approval_service=approval_svc,
+            context=_ctx(),
+        )
+
+    # 3. Duplicate older than newest 200 rows is STILL detected
+    with connect(db_path) as db:
+        for i in range(205):
+            db.execute(
+                """INSERT INTO tool_approvals (
+                    approval_id, tool_name, tool_version, tool_description,
+                    risk_level, required_scopes_json, principal_id, session_id,
+                    canonical_arguments_json, action_digest, status, created_at, expires_at
+                ) VALUES (?, 'other.tool', '1.0.0', 'filler', 'reversible_write',
+                    '[]', 'local_user', 'sess-m73', '{}', ?, 'denied',
+                    '2099-01-01T00:00:00Z', '2099-01-01T00:05:00Z')""",
+                (f"filler-{i}", f"{i:064x}"),
+            )
+    with pytest.raises(ApprovalDuplicateError):
+        prop_svc.request_change_approval(
+            proposal_id=prop.proposal_id,
+            change_index=0,
+            approval_service=approval_svc,
+            context=_ctx(),
+        )
+
+    # 4. Revoked / denied / consumed / expired do NOT block a new request
+    approval_svc.revoke(first.approval_id)
+    second = prop_svc.request_change_approval(
+        proposal_id=prop.proposal_id,
+        change_index=0,
+        approval_service=approval_svc,
+        context=_ctx(),
+    )
+    approval_svc.deny(second.approval_id)
+    third = prop_svc.request_change_approval(
+        proposal_id=prop.proposal_id,
+        change_index=0,
+        approval_service=approval_svc,
+        context=_ctx(),
+    )
+    approval_svc.approve(third.approval_id)
+    consumed = approval_svc.consume_approved_action(
+        approval_id=third.approval_id,
+        expected_action_digest=third.action_digest,
+        principal_id="local_user",
+        session_id="sess-m73",
+    )
+    assert consumed.ok is True
+    fourth = prop_svc.request_change_approval(
+        proposal_id=prop.proposal_id,
+        change_index=0,
+        approval_service=approval_svc,
+        context=_ctx(),
+        ttl_seconds=10,
+    )
+    # Force expiration via future clock check inside create_approval_request
+    future = datetime.now(timezone.utc) + timedelta(seconds=60)
+    with patch("app.tools.approvals.utc_now", return_value=future):
+        fifth = prop_svc.request_change_approval(
+            proposal_id=prop.proposal_id,
+            change_index=0,
+            approval_service=approval_svc,
+            context=_ctx(),
+        )
+    assert fifth.approval_id != fourth.approval_id
+    assert _sha256(app_file) == orig_hash
+
+
+def test_m731_requires_valid_stored_proposed_sha256(tmp_path: Path) -> None:
+    from app.core.database import connect
+
+    db_path = tmp_path / "m731-hash.db"
+    initialize_database(db_path)
+    root = tmp_path / "proj"
+    root.mkdir()
+    app_file = root / "app.py"
+    app_file.write_text("x = 1\n", encoding="utf-8", newline="\n")
+
+    ws_svc = WorkspaceService(db_path=db_path)
+    ws = ws_svc.add_workspace(str(root))
+    prop_svc = ProposalService(db_path=db_path, workspace_service=ws_svc)
+    approval_svc = ApprovalService(build_default_registry(), db_path=db_path)
+    settings = Settings(ghost_default_provider="local", ollama_model="qwen2.5:3b")
+
+    reply = _plan_json(
+        [{"path": "app.py", "operation": "modify", "explanation": "Edit", "proposed_content": "x = 2\n"}]
+    )
+    with patch("app.tools.proposals.ModelRouter.generate", new=AsyncMock(return_value=(reply, "local"))):
+        prop = asyncio.run(
+            prop_svc.generate_proposal(
+                workspace_id=ws.workspace_id,
+                objective="Edit x",
+                selected_files=["app.py"],
+                settings=settings,
+                provider="local",
+            )
+        )
+    prop_svc.accept_proposal(prop.proposal_id)
+
+    for bad_hash in (None, "not-a-sha256", "A" * 64, "0" * 64):
+        mutated_plan = json.loads(json.dumps(prop.plan))
+        if bad_hash is None:
+            mutated_plan["changes"][0].pop("proposed_sha256", None)
+        else:
+            mutated_plan["changes"][0]["proposed_sha256"] = bad_hash
+        with connect(db_path) as db:
+            db.execute(
+                "UPDATE workspace_proposals SET plan_json = ? WHERE proposal_id = ?",
+                (json.dumps(mutated_plan), prop.proposal_id),
+            )
+        with pytest.raises(ProposalValidationError):
+            prop_svc.request_change_approval(
+                proposal_id=prop.proposal_id,
+                change_index=0,
+                approval_service=approval_svc,
+                context=_ctx(),
+            )

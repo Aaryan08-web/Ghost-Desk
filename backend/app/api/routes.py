@@ -55,6 +55,7 @@ from app.core.settings_store import (
     validate_provider,
 )
 from app.tools import (
+    ApprovalDuplicateError,
     ApprovalNotFoundError,
     ApprovalPolicyRejectedError,
     ApprovalService,
@@ -1248,7 +1249,7 @@ async def accept_workspace_proposal(proposal_id: str):
         record = service.accept_proposal(proposal_id)
     except ProposalNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Proposal not found.") from exc
-    except (ProposalStaleError, ProposalStateError) as exc:
+    except (ProposalStaleError, ProposalStateError, ApprovalDuplicateError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return record.to_public_dict()
 
@@ -1319,7 +1320,7 @@ async def request_proposal_change_approval(proposal_id: str, change_index: int):
         raise HTTPException(status_code=404, detail="Workspace not found.") from exc
     except WorkspaceDisabledError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except (ProposalStaleError, ProposalStateError) as exc:
+    except (ProposalStaleError, ProposalStateError, ApprovalDuplicateError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (ProposalValidationError, WorkspacePathError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

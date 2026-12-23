@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 import hashlib
 import json
+import os
 from pathlib import Path
 import secrets
 import sqlite3
@@ -69,6 +70,10 @@ class ApprovalError(Exception):
 
 class ApprovalNotFoundError(ApprovalError):
     """Raised when an approval record does not exist."""
+
+
+class ApprovalDuplicateError(ApprovalError):
+    """Raised when an active pending/approved request already exists for the target."""
 
 
 class ApprovalTransitionError(ApprovalError):
@@ -354,6 +359,44 @@ class ApprovalService:
                 raise EmergencyStopActiveError(
                     "Emergency stop is active; new approval requests are blocked."
                 )
+            # Expire overdue records inside the transaction before duplicate checks.
+            self._expire_overdue_in_tx(db, created_str)
+
+            # Atomic duplicate protection for workspace.apply_proposal_change across ALL active rows.
+            if validated_call.name == "workspace.apply_proposal_change":
+                new_args = json.loads(validated_call.canonical_arguments_json)
+                new_ws = new_args.get("workspace_id")
+                new_prop = new_args.get("proposal_id")
+                new_rel = new_args.get("relative_path")
+                if isinstance(new_rel, str):
+                    new_norm_rel = os.path.normcase(new_rel)
+                    active_rows = db.execute(
+                        """SELECT canonical_arguments_json
+                           FROM tool_approvals
+                           WHERE tool_name = ? AND status IN (?, ?)""",
+                        (
+                            validated_call.name,
+                            ApprovalStatus.PENDING.value,
+                            ApprovalStatus.APPROVED.value,
+                        ),
+                    ).fetchall()
+                    for active_row in active_rows:
+                        try:
+                            existing_args = json.loads(str(active_row["canonical_arguments_json"]))
+                        except ValueError:
+                            continue
+                        existing_rel = existing_args.get("relative_path")
+                        if (
+                            existing_args.get("workspace_id") == new_ws
+                            and existing_args.get("proposal_id") == new_prop
+                            and isinstance(existing_rel, str)
+                            and os.path.normcase(existing_rel) == new_norm_rel
+                        ):
+                            db.execute("COMMIT")
+                            raise ApprovalDuplicateError(
+                                "An active pending or approved request already exists for this file change."
+                            )
+
             db.execute(
                 """INSERT INTO tool_approvals (
                     approval_id, tool_name, tool_version, tool_description,

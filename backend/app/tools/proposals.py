@@ -749,11 +749,15 @@ class ProposalService:
             raise ProposalValidationError("Proposed file content exceeds maximum size limit.")
         actual_proposed_sha256 = _sha256_bytes(proposed_bytes)
         stored_proposed_sha256 = change.get("proposed_sha256")
-        if stored_proposed_sha256 is not None:
-            if not isinstance(stored_proposed_sha256, str) or not secrets.compare_digest(
-                actual_proposed_sha256, stored_proposed_sha256
-            ):
-                raise ProposalValidationError("Proposed content hash mismatch detected.")
+        if (
+            not isinstance(stored_proposed_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", stored_proposed_sha256)
+        ):
+            raise ProposalValidationError(
+                "Proposal is missing a valid stored proposed SHA-256 hash. Regenerate the proposal."
+            )
+        if not secrets.compare_digest(actual_proposed_sha256, stored_proposed_sha256):
+            raise ProposalValidationError("Proposed content hash mismatch detected.")
 
         _, root_path = self._workspaces._get_enabled_workspace_root(record.workspace_id)
         target, canonical_rel = _resolve_contained_path(
@@ -786,27 +790,6 @@ class ProposalService:
                 raise ProposalValidationError("File creation must not include a base SHA-256 hash.")
             if os.path.lexists(target):
                 raise ProposalStaleError("Create target already exists on disk.")
-
-        # Prevent duplicate conflicting pending/approved requests for the same target.
-        norm_target = os.path.normcase(canonical_rel)
-        for existing in approval_service.list_approvals(limit=200):
-            if existing.status not in (ApprovalStatus.PENDING, ApprovalStatus.APPROVED):
-                continue
-            if existing.tool_name != WORKSPACE_APPLY_TOOL_NAME:
-                continue
-            try:
-                args = json.loads(existing.canonical_arguments_json)
-            except ValueError:
-                continue
-            if (
-                args.get("workspace_id") == record.workspace_id
-                and args.get("proposal_id") == record.proposal_id
-                and isinstance(args.get("relative_path"), str)
-                and os.path.normcase(args["relative_path"]) == norm_target
-            ):
-                raise ProposalStateError(
-                    "An active pending or approved request already exists for this file change."
-                )
 
         raw_arguments = {
             "workspace_id": record.workspace_id,
