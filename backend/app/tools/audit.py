@@ -365,12 +365,12 @@ class AuditService:
             db.close()
 
         expected_prev_hash = GENESIS_PREV_HASH
-        expected_seq: int | None = None
+        expected_seq = 0
         checked = 0
 
         for row in rows:
             event = _row_to_audit_event(row)
-            if expected_seq is not None and event.seq != expected_seq + 1:
+            if event.seq != expected_seq + 1:
                 return AuditChainVerification(
                     valid=False,
                     checked_events=checked,

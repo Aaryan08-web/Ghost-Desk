@@ -242,7 +242,9 @@ def test_triggers_reject_update_delete_and_chain_detects_tampering(tmp_path: Pat
         raw2.close()
     gap = audit_2.verify_chain()
     assert gap.valid is False
-    assert gap.reason == "prev_hash_mismatch"
+    assert gap.error_seq == 2
+    assert gap.checked_events == 0
+    assert gap.reason == "sequence_gap_or_reorder"
 
 
 def test_atomic_rollback_when_audit_insert_fails(tmp_path: Path) -> None:
@@ -342,3 +344,62 @@ def test_audit_api_read_only_auth_filters_and_pagination(tmp_path: Path) -> None
             assert client.post("/api/audit/events", headers=_bearer(), json={}).status_code == 405
             assert client.patch("/api/audit/events", headers=_bearer(), json={}).status_code == 405
             assert client.delete("/api/audit/events", headers=_bearer()).status_code == 405
+
+
+def test_verify_chain_enforces_genesis_sequence_starts_at_one(tmp_path: Path) -> None:
+    t0 = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
+
+    # Empty audit table remains valid with 0 checked events.
+    empty_db = tmp_path / "m6411-empty.db"
+    initialize_database(empty_db)
+    empty_audit = AuditService(db_path=empty_db)
+    empty_res = empty_audit.verify_chain()
+    assert empty_res.valid is True
+    assert empty_res.checked_events == 0
+    assert empty_res.head_hash == GENESIS_PREV_HASH
+
+    # Normal chain starting at seq 1 passes verification.
+    seq_db = tmp_path / "m6411-seq.db"
+    initialize_database(seq_db)
+    approvals = ApprovalService(_registry(), db_path=seq_db)
+    audit = AuditService(db_path=seq_db)
+    r1 = approvals.create_approval_request("fs.write", {"path": "a.txt", "content": "1"}, _ctx(), now=t0)
+    approvals.approve(r1.approval_id, now=t0 + timedelta(seconds=1))
+    assert audit.verify_chain().valid is True
+
+    # Changing first event seq from 1 -> 5 (trigger temporarily dropped) must fail.
+    raw = sqlite3.connect(seq_db)
+    try:
+        raw.execute("DROP TRIGGER trg_tool_audit_events_no_update")
+        raw.execute("UPDATE tool_audit_events SET seq = 6 WHERE seq = 2")
+        raw.execute("UPDATE tool_audit_events SET seq = 5 WHERE seq = 1")
+        raw.commit()
+    finally:
+        raw.close()
+
+    res_bad_first = audit.verify_chain()
+    assert res_bad_first.valid is False
+    assert res_bad_first.checked_events == 0
+    assert res_bad_first.error_seq == 5
+    assert res_bad_first.reason == "sequence_gap_or_reorder"
+
+    # A later sequence gap (seq 1, then seq 3) must also fail.
+    gap_db = tmp_path / "m6411-later-gap.db"
+    initialize_database(gap_db)
+    approvals_g = ApprovalService(_registry(), db_path=gap_db)
+    audit_g = AuditService(db_path=gap_db)
+    rg = approvals_g.create_approval_request("fs.write", {"path": "b.txt", "content": "2"}, _ctx(), now=t0)
+    approvals_g.approve(rg.approval_id, now=t0 + timedelta(seconds=1))
+    raw_g = sqlite3.connect(gap_db)
+    try:
+        raw_g.execute("DROP TRIGGER trg_tool_audit_events_no_update")
+        raw_g.execute("UPDATE tool_audit_events SET seq = 3 WHERE seq = 2")
+        raw_g.commit()
+    finally:
+        raw_g.close()
+
+    res_gap = audit_g.verify_chain()
+    assert res_gap.valid is False
+    assert res_gap.checked_events == 1
+    assert res_gap.error_seq == 3
+    assert res_gap.reason == "sequence_gap_or_reorder"
