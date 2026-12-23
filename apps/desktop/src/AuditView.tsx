@@ -39,6 +39,8 @@ const EVENT_TYPE_OPTIONS = [
   'approval_expired',
   'approval_revoked',
   'approval_consumed',
+  'emergency_stop_activated',
+  'emergency_stop_cleared',
 ]
 
 export function AuditView({ apiToken, apiFetch }: AuditViewProps) {

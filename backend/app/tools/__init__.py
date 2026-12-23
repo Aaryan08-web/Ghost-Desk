@@ -47,6 +47,18 @@ from app.tools.contracts import (
     UnknownToolError,
     ValidatedToolCall,
 )
+from app.tools.emergency_stop import (
+    CLEAR_EMERGENCY_STOP_PHRASE,
+    EmergencyStopActionResult,
+    EmergencyStopActiveError,
+    EmergencyStopConfirmationError,
+    EmergencyStopError,
+    EmergencyStopService,
+    EmergencyStopStateError,
+    EmergencyStopStatus,
+    is_emergency_stop_active_in_tx,
+    read_emergency_stop_in_tx,
+)
 from app.tools.policy import (
     PolicyContext,
     PolicyDecision,
@@ -63,6 +75,7 @@ __all__ = [
     "ACTION_DIGEST_VERSION",
     "DEFAULT_APPROVAL_TTL_SECONDS",
     "AUDIT_HASH_VERSION",
+    "CLEAR_EMERGENCY_STOP_PHRASE",
     "GENESIS_PREV_HASH",
     "MAX_APPROVAL_TTL_SECONDS",
     "MAX_ARGUMENT_BYTES",
@@ -80,6 +93,13 @@ __all__ = [
     "AuditEventType",
     "AuditService",
     "DuplicateToolError",
+    "EmergencyStopActionResult",
+    "EmergencyStopActiveError",
+    "EmergencyStopConfirmationError",
+    "EmergencyStopError",
+    "EmergencyStopService",
+    "EmergencyStopStateError",
+    "EmergencyStopStatus",
     "InvalidToolDefinitionError",
     "PermissionScope",
     "PolicyContext",
@@ -106,4 +126,6 @@ __all__ = [
     "build_default_registry",
     "compute_action_digest",
     "compute_audit_event_hash",
+    "is_emergency_stop_active_in_tx",
+    "read_emergency_stop_in_tx",
 ]

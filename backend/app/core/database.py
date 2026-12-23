@@ -235,6 +235,116 @@ def _apply_tool_audit_events_table(db: sqlite3.Connection) -> None:
     )
 
 
+def _apply_emergency_stop_and_audit_v5(db: sqlite3.Connection) -> None:
+    """Migration 5: add singleton emergency-stop state and extend audit event types."""
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS ghost_safety_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            emergency_stop_active INTEGER NOT NULL CHECK (emergency_stop_active IN (0, 1)),
+            activated_at TEXT,
+            activated_by_principal TEXT,
+            activated_by_session TEXT,
+            cleared_at TEXT,
+            cleared_by_principal TEXT,
+            cleared_by_session TEXT,
+            generation INTEGER NOT NULL CHECK (generation >= 0),
+            updated_at TEXT NOT NULL
+        )"""
+    )
+    db.execute(
+        """INSERT OR IGNORE INTO ghost_safety_state (
+            id, emergency_stop_active, generation, updated_at
+        ) VALUES (1, 0, 0, '1970-01-01T00:00:00Z')"""
+    )
+
+    # SQLite cannot alter CHECK constraints in place; rebuild tool_audit_events
+    # while preserving every explicit seq, event_id, timestamp, field, and hash.
+    db.execute("DROP TRIGGER IF EXISTS trg_tool_audit_events_no_update")
+    db.execute("DROP TRIGGER IF EXISTS trg_tool_audit_events_no_delete")
+    db.execute(
+        """CREATE TABLE tool_audit_events_v5 (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id TEXT NOT NULL UNIQUE,
+            event_type TEXT NOT NULL CHECK(
+                event_type IN (
+                    'approval_requested',
+                    'approval_approved',
+                    'approval_denied',
+                    'approval_expired',
+                    'approval_revoked',
+                    'approval_consumed',
+                    'emergency_stop_activated',
+                    'emergency_stop_cleared'
+                )
+            ),
+            occurred_at TEXT NOT NULL,
+            principal_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            approval_id TEXT,
+            tool_name TEXT,
+            tool_version TEXT,
+            risk_level TEXT CHECK(
+                risk_level IS NULL OR risk_level IN (
+                    'read_only',
+                    'reversible_write',
+                    'external_side_effect',
+                    'destructive'
+                )
+            ),
+            required_scopes_json TEXT NOT NULL,
+            action_digest TEXT,
+            prev_event_hash TEXT NOT NULL,
+            event_hash TEXT NOT NULL UNIQUE
+        )"""
+    )
+    db.execute(
+        """INSERT INTO tool_audit_events_v5 (
+            seq, event_id, event_type, occurred_at, principal_id, session_id,
+            approval_id, tool_name, tool_version, risk_level,
+            required_scopes_json, action_digest, prev_event_hash, event_hash
+        )
+        SELECT
+            seq, event_id, event_type, occurred_at, principal_id, session_id,
+            approval_id, tool_name, tool_version, risk_level,
+            required_scopes_json, action_digest, prev_event_hash, event_hash
+        FROM tool_audit_events
+        ORDER BY seq ASC"""
+    )
+    db.execute("DROP TABLE tool_audit_events")
+    db.execute("ALTER TABLE tool_audit_events_v5 RENAME TO tool_audit_events")
+
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_tool_audit_events_occurred_at
+        ON tool_audit_events (occurred_at DESC, seq DESC)"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_tool_audit_events_event_type
+        ON tool_audit_events (event_type, seq DESC)"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_tool_audit_events_approval_id
+        ON tool_audit_events (approval_id, seq ASC)"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_tool_audit_events_principal_session
+        ON tool_audit_events (principal_id, session_id, seq DESC)"""
+    )
+    db.execute(
+        """CREATE TRIGGER IF NOT EXISTS trg_tool_audit_events_no_update
+        BEFORE UPDATE ON tool_audit_events
+        BEGIN
+            SELECT RAISE(ABORT, 'tool_audit_events is append-only');
+        END"""
+    )
+    db.execute(
+        """CREATE TRIGGER IF NOT EXISTS trg_tool_audit_events_no_delete
+        BEFORE DELETE ON tool_audit_events
+        BEGIN
+            SELECT RAISE(ABORT, 'tool_audit_events is append-only');
+        END"""
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         version=1,
@@ -255,6 +365,11 @@ MIGRATIONS: tuple[Migration, ...] = (
         version=4,
         name="add_tool_audit_events_table",
         apply=_apply_tool_audit_events_table,
+    ),
+    Migration(
+        version=5,
+        name="add_emergency_stop_and_extend_audit_types",
+        apply=_apply_emergency_stop_and_audit_v5,
     ),
 )
 

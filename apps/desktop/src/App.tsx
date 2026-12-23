@@ -20,7 +20,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { ApprovalsView } from './ApprovalsView'
+import { ApprovalsView, type EmergencyStopState } from './ApprovalsView'
 import { AuditView } from './AuditView'
 import { MarkdownMessage } from './MarkdownMessage'
 import { SettingsView, type SettingsSnapshot } from './SettingsView'
@@ -107,6 +107,8 @@ export default function App() {
   const [retrying, setRetrying] = useState(false)
   const [configReloadToken, setConfigReloadToken] = useState(0)
   const [sessionInstanceId, setSessionInstanceId] = useState<string | null>(null)
+  const [emergencyStop, setEmergencyStop] = useState<EmergencyStopState | null>(null)
+  const [emergencyStopError, setEmergencyStopError] = useState<string | null>(null)
 
   const mountedRef = useRef(true)
   const apiSessionRef = useRef<ApiSession | null>(null)
@@ -787,6 +789,32 @@ export default function App() {
   const activeConversationTitle =
     conversations.find(c => c.id === conversationId)?.title || 'Conversation'
 
+  const refreshEmergencyStop = useCallback(async () => {
+    const session = getValidSession()
+    if (!session) return
+    try {
+      const resp = await apiFetch('/safety/emergency-stop', session.api_token)
+      const body = await resp.json().catch(() => null)
+      if (!resp.ok) {
+        throw new Error(body?.detail?.message || body?.detail || `HTTP ${resp.status}`)
+      }
+      if (!mountedRef.current) return
+      setEmergencyStop(body as EmergencyStopState)
+      setEmergencyStopError(null)
+    } catch (error) {
+      if (!mountedRef.current) return
+      setEmergencyStopError(
+        `Could not read emergency-stop status: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      )
+    }
+  }, [getValidSession])
+
+  useEffect(() => {
+    if (backend.state === 'ready' && sessionInstanceId) {
+      void refreshEmergencyStop()
+    }
+  }, [backend.state, sessionInstanceId, activeView, refreshEmergencyStop])
+
   const composerPlaceholder = chatEnabled
     ? 'Message GHOST…'
     : backend.state === 'starting'
@@ -998,6 +1026,20 @@ export default function App() {
         <div><div className="eyebrow">PERSONAL INTELLIGENCE / CONSOLE</div><h1>Good day.</h1><p>Your assistant is ready when you are.</p></div>
         <div className={`status ${statusClass}`} role="status" aria-live="polite"><i/> {statusLabel}</div>
       </header>
+      {emergencyStop?.active && (
+        <div className="backendBanner failed" role="alert">
+          <span>
+            Emergency stop ACTIVE{emergencyStop.activated_at ? ` since ${new Date(emergencyStop.activated_at).toLocaleString()}` : ''}. Tool approvals are blocked; ordinary chat, settings, and audit remain available.
+          </span>
+          <button
+            type="button"
+            className="retryBtn"
+            onClick={() => setActiveView('approvals')}
+          >
+            Manage Safety
+          </button>
+        </div>
+      )}
       {activeView === 'settings' ? (
         <SettingsView
           apiToken={getValidSession()?.api_token ?? null}
@@ -1013,6 +1055,9 @@ export default function App() {
         <ApprovalsView
           apiToken={getValidSession()?.api_token ?? null}
           apiFetch={apiFetch}
+          emergencyStop={emergencyStop}
+          emergencyStopError={emergencyStopError}
+          onRefreshEmergencyStop={refreshEmergencyStop}
         />
       ) : activeView === 'audit' ? (
         <AuditView

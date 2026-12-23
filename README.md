@@ -263,7 +263,16 @@ GHOST records approval lifecycle events in an append-only, hash-chained SQLite t
 - **Atomic writes:** `approval_requested`, `approval_approved`, `approval_denied`, `approval_expired`, `approval_revoked`, and `approval_consumed` are inserted inside the same SQLite `BEGIN IMMEDIATE` transaction as each approval state change. If audit insertion fails, the transition rolls back.
 - **Append-only & hash chain:** SQLite `BEFORE UPDATE` and `BEFORE DELETE` triggers reject row modifications. Each event stores a server-computed SHA-256 hash over canonical JSON including `prev_event_hash` (starting from the all-zero genesis hash). `AuditService.verify_chain()` detects altered rows, broken links, or sequence gaps. *Honest limitation:* a privileged local attacker with direct write access to the SQLite file could drop triggers, rewrite rows, and recompute the chain.
 - **Privacy & no execution:** audit events never store raw tool arguments, user prompts, conversation content, API tokens, or credentials. `approval_consumed` records consumption of the single-use approval token only — it does **not** prove or perform tool execution.
-- **Read-only access:** authenticated `GET /api/audit/events` supports bounded pagination (`limit`/`offset`), `event_type`, and `approval_id` filters, returning events plus live hash-chain verification status. Open **Audit** in the desktop sidebar (`apps/desktop/src/AuditView.tsx`) to inspect events. Emergency stop belongs to M6.4.2.
+- **Read-only access:** authenticated `GET /api/audit/events` supports bounded pagination (`limit`/`offset`), `event_type`, and `approval_id` filters, returning events plus live hash-chain verification status. Open **Audit** in the desktop sidebar (`apps/desktop/src/AuditView.tsx`) to inspect events.
+
+## Persistent Emergency Stop (M6.4.2)
+
+GHOST's persistent, fail-closed emergency stop lives in `backend/app/tools/emergency_stop.py`, backed by SQLite migration v5 (`ghost_safety_state` singleton row + extended `tool_audit_events` CHECK constraint preserving all existing rows, sequences, triggers, and hashes).
+
+- **Behavior when active:** atomically expires overdue approvals, revokes all remaining `pending` and `approved` records (auditing each), sets `emergency_stop_active = 1`, and appends `emergency_stop_activated`. Checks run inside the same `BEGIN IMMEDIATE` transaction as approval creation, approval, and consumption — blocking all tool approvals across restarts without shutting down GHOST or disabling ordinary chat, settings, or audit inspection.
+- **Explicit clearing:** clearing requires the exact confirmation phrase `CLEAR GHOST EMERGENCY STOP`, appends `emergency_stop_cleared`, and **never** restores previously revoked approvals.
+- **Authenticated API & UI:** `GET /api/safety/emergency-stop`, `POST /api/safety/emergency-stop/activate`, and `POST /api/safety/emergency-stop/clear` (no generic `PATCH`). Manage the stop under **Approvals**; an unmistakable warning banner appears whenever active.
+- **Future executor contract (no execution yet):** every future tool dispatcher must check persisted emergency-stop state immediately before invoking an action. No model output, approval record, or frontend value may override an active stop.
 
 ## Configure AI
 

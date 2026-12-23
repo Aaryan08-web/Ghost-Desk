@@ -96,7 +96,7 @@ def test_migration_v4_preserves_existing_records_and_creates_triggers(tmp_path: 
 
     initialize_database(db_path)
     with connect(db_path) as db:
-        assert get_schema_version(db) == 4
+        assert get_schema_version(db) == MIGRATIONS[-1].version
         assert db.execute("SELECT title FROM conversations WHERE id='c1'").fetchone()[0] == "Keep chat"
         assert db.execute("SELECT content FROM messages WHERE conversation_id='c1'").fetchone()[0] == "hi"
         assert db.execute("SELECT value FROM app_settings WHERE key='default_provider'").fetchone()[0] == "local"

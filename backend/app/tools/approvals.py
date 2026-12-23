@@ -33,6 +33,10 @@ from app.tools.contracts import (
     ToolRiskLevel,
     serialize_canonical_arguments,
 )
+from app.tools.emergency_stop import (
+    EmergencyStopActiveError,
+    is_emergency_stop_active_in_tx,
+)
 from app.tools.policy import (
     PolicyContext,
     PolicyDecision,
@@ -345,6 +349,11 @@ class ApprovalService:
         db = self._open_tx()
         try:
             db.execute("BEGIN IMMEDIATE")
+            if is_emergency_stop_active_in_tx(db):
+                db.execute("COMMIT")
+                raise EmergencyStopActiveError(
+                    "Emergency stop is active; new approval requests are blocked."
+                )
             db.execute(
                 """INSERT INTO tool_approvals (
                     approval_id, tool_name, tool_version, tool_description,
@@ -534,6 +543,11 @@ class ApprovalService:
         db = self._open_tx()
         try:
             db.execute("BEGIN IMMEDIATE")
+            if target_status is ApprovalStatus.APPROVED and is_emergency_stop_active_in_tx(db):
+                db.execute("COMMIT")
+                raise EmergencyStopActiveError(
+                    "Emergency stop is active; approving requests is blocked."
+                )
             self._expire_overdue_in_tx(db, now_str)
             existing = db.execute(
                 "SELECT * FROM tool_approvals WHERE approval_id = ?",
@@ -708,6 +722,13 @@ class ApprovalService:
         db = self._open_tx()
         try:
             db.execute("BEGIN IMMEDIATE")
+            if is_emergency_stop_active_in_tx(db):
+                db.execute("COMMIT")
+                return ApprovalConsumeResult(
+                    ok=False,
+                    reason_code="emergency_stop_active",
+                    message="Emergency stop is active; approval consumption is blocked.",
+                )
             self._expire_overdue_in_tx(db, now_str)
             existing = db.execute(
                 "SELECT * FROM tool_approvals WHERE approval_id = ?",

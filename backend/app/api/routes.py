@@ -62,6 +62,10 @@ from app.tools import (
     AuditEventType,
     AuditService,
     DEFAULT_APPROVAL_TTL_SECONDS,
+    EmergencyStopActiveError,
+    EmergencyStopConfirmationError,
+    EmergencyStopService,
+    EmergencyStopStateError,
     MAX_APPROVAL_TTL_SECONDS,
     PolicyContext,
     PolicyRules,
@@ -903,6 +907,11 @@ async def create_approval_request(request: CreateApprovalRequest):
             context,
             ttl_seconds=request.ttl_seconds,
         )
+    except EmergencyStopActiveError as exc:
+        raise HTTPException(
+            status_code=423,
+            detail={"reason_code": exc.reason_code, "message": str(exc)},
+        ) from exc
     except ApprovalPolicyRejectedError as exc:
         raise HTTPException(
             status_code=403,
@@ -922,6 +931,11 @@ async def approve_tool_request(approval_id: str):
     service = get_approval_service()
     try:
         record = service.approve(approval_id)
+    except EmergencyStopActiveError as exc:
+        raise HTTPException(
+            status_code=423,
+            detail={"reason_code": exc.reason_code, "message": str(exc)},
+        ) from exc
     except ApprovalNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Approval record not found.") from exc
     except ApprovalTransitionError as exc:
@@ -977,3 +991,69 @@ async def list_audit_events(
         "limit": limit,
         "offset": offset,
     }
+
+
+class ClearEmergencyStopRequest(BaseModel):
+    """Strict request body for clearing an active emergency stop."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    confirmation: str = Field(min_length=1, max_length=128)
+
+
+def get_emergency_stop_service() -> EmergencyStopService:
+    """Return the persistent EmergencyStopService backed by the configured SQLite DB."""
+    return EmergencyStopService()
+
+
+@router.get("/safety/emergency-stop")
+async def get_emergency_stop_status():
+    service = get_emergency_stop_service()
+    try:
+        state = service.get_status()
+    except EmergencyStopStateError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"reason_code": "safety_state_unavailable", "message": str(exc)},
+        ) from exc
+    return state.to_public_dict()
+
+
+@router.post("/safety/emergency-stop/activate")
+async def activate_emergency_stop():
+    service = get_emergency_stop_service()
+    context = _build_trusted_request_context()
+    try:
+        result = service.activate(
+            principal_id=context.principal_id,
+            session_id=context.session_id,
+        )
+    except EmergencyStopStateError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"reason_code": "safety_state_unavailable", "message": str(exc)},
+        ) from exc
+    return result.to_public_dict()
+
+
+@router.post("/safety/emergency-stop/clear")
+async def clear_emergency_stop(request: ClearEmergencyStopRequest):
+    service = get_emergency_stop_service()
+    context = _build_trusted_request_context()
+    try:
+        result = service.clear(
+            principal_id=context.principal_id,
+            session_id=context.session_id,
+            confirmation=request.confirmation,
+        )
+    except EmergencyStopConfirmationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"reason_code": "invalid_confirmation", "message": str(exc)},
+        ) from exc
+    except EmergencyStopStateError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"reason_code": "safety_state_unavailable", "message": str(exc)},
+        ) from exc
+    return result.to_public_dict()
