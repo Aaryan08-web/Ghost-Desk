@@ -305,3 +305,93 @@ def test_workspace_api_auth_and_read_only_boundaries(tmp_path: Path) -> None:
             rem = client.delete(f"/api/workspaces/{ws_id}", headers=_bearer())
             assert rem.status_code == 200 and rem.json()["deleted"] is True
             assert (root / "notes.md").exists()
+
+
+def test_windows_ads_and_trailing_alias_paths_blocked(tmp_path: Path) -> None:
+    db_path = tmp_path / "m711-ads.db"
+    initialize_database(db_path)
+    root = tmp_path / "ws"
+    root.mkdir()
+    (root / "README.md").write_text("# Safe\n", encoding="utf-8", newline="\n")
+    (root / ".env.example").write_text("OLLAMA_MODEL=qwen2.5:3b\n", encoding="utf-8", newline="\n")
+    (root / ".env").write_text("OPENAI_API_KEY=sk-secret\n", encoding="utf-8", newline="\n")
+    (root / "private.pem").write_text("KEY", encoding="utf-8", newline="\n")
+
+    svc = WorkspaceService(db_path=db_path)
+    ws = svc.add_workspace(str(root))
+
+    # Ordinary files still work
+    assert svc.preview_file(ws.workspace_id, "README.md").content == "# Safe\n"
+    assert "OLLAMA_MODEL" in svc.preview_file(ws.workspace_id, ".env.example").content
+
+    if os.name == "nt":
+        # Create an actual NTFS alternate data stream when supported.
+        ads_path = f"{root / '.env'}:alternate.txt"
+        try:
+            with open(ads_path, "w", encoding="utf-8") as fh:
+                fh.write("HIDDEN STREAM")
+        except OSError:
+            pass
+
+        for bad_rel in (
+            ".env:alternate.txt",
+            "private.pem:alternate.txt",
+            "README.md:stream",
+            "sub/file.txt::$DATA",
+            ".env.",
+            ".env ",
+        ):
+            with pytest.raises(WorkspacePathError):
+                svc.preview_file(ws.workspace_id, bad_rel)
+            with pytest.raises(WorkspacePathError):
+                svc.get_metadata(ws.workspace_id, bad_rel)
+
+        # HTTP API must reject ADS paths without leaking host paths
+        with patch("app.api.routes.get_workspace_service", return_value=svc):
+            with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+                resp = client.get(
+                    f"/api/workspaces/{ws.workspace_id}/preview?path=.env:alternate.txt",
+                    headers=_bearer(),
+                )
+                assert resp.status_code == 400
+                assert str(tmp_path) not in resp.text
+
+
+def test_reparse_point_inspection_fails_closed(tmp_path: Path) -> None:
+    db_path = tmp_path / "m711-failclosed.db"
+    initialize_database(db_path)
+    root = tmp_path / "ws"
+    root.mkdir()
+    child = root / "README.md"
+    child.write_text("# Safe\n", encoding="utf-8", newline="\n")
+
+    svc = WorkspaceService(db_path=db_path)
+    ws = svc.add_workspace(str(root))
+
+    real_lstat = os.lstat
+
+    def _deny_child(path, *args, **kwargs):
+        if Path(path) == child:
+            raise PermissionError("Access denied")
+        return real_lstat(path, *args, **kwargs)
+
+    # Uninspectable entry during directory listing must fail closed (never skip/allow).
+    with patch("app.tools.workspace.os.lstat", side_effect=_deny_child):
+        with pytest.raises(WorkspacePathError) as exc_list:
+            svc.list_directory(ws.workspace_id)
+        assert str(tmp_path) not in str(exc_list.value)
+
+        with pytest.raises(WorkspacePathError) as exc_prev:
+            svc.preview_file(ws.workspace_id, "README.md")
+        assert str(tmp_path) not in str(exc_prev.value)
+
+    # Uninspectable ancestor during root validation must fail closed.
+    def _deny_root(path, *args, **kwargs):
+        if Path(path) == root:
+            raise PermissionError("Ancestor access denied")
+        return real_lstat(path, *args, **kwargs)
+
+    with patch("app.tools.workspace.os.lstat", side_effect=_deny_root):
+        with pytest.raises(WorkspacePathError) as exc_root:
+            svc.add_workspace(str(root))
+        assert str(tmp_path) not in str(exc_root.value)

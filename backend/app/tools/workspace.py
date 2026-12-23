@@ -179,11 +179,17 @@ def _is_unc_or_device_path(raw: str) -> bool:
 
 
 def _is_reparse_point(path: Path) -> bool:
-    """Return True if ``path`` is a symlink, Windows junction, or reparse point."""
+    """Return True if ``path`` is a symlink, Windows junction, or reparse point.
+
+    Fails closed by raising ``WorkspacePathError`` when ``os.lstat`` fails
+    (missing path, permission error, or other inspection failure).
+    """
     try:
         st = os.lstat(path)
-    except OSError:
-        return False
+    except OSError as exc:
+        raise WorkspacePathError(
+            "Path does not exist or cannot be safely inspected."
+        ) from exc
     if stat.S_ISLNK(st.st_mode):
         return True
     attrs = getattr(st, "st_file_attributes", 0)
@@ -235,6 +241,12 @@ def _validate_root_directory(raw_path: str) -> tuple[Path, str, str]:
     if _is_filesystem_root(candidate):
         raise WorkspacePathError("Entire filesystem or drive roots cannot be added as workspaces.")
 
+    if os.name == "nt":
+        # Reject colon/ADS syntax in any component after the drive anchor.
+        for part in candidate.parts[1:]:
+            if ":" in part:
+                raise WorkspacePathError("Alternate data streams and colon syntax are not allowed.")
+
     # Reject reparse points / symlinks on the target and any ancestor component.
     current = candidate
     while True:
@@ -271,11 +283,13 @@ def _resolve_contained_path(
     if _CONTROL_CHAR_RE.search(relative_path):
         raise WorkspacePathError("Relative path contains invalid characters.")
 
-    raw = relative_path.strip()
-    if raw in ("", "."):
-        if allow_root:
-            return root, ""
-        raise WorkspacePathError("A relative file path is required.")
+    raw = relative_path
+    if raw.strip() in ("", "."):
+        if raw == "" or raw == ".":
+            if allow_root:
+                return root, ""
+            raise WorkspacePathError("A relative file path is required.")
+        raise WorkspacePathError("Path segments cannot have leading or trailing whitespace.")
 
     if _is_unc_or_device_path(raw) or raw.startswith("/") or raw.startswith("\\"):
         raise WorkspacePathError("Absolute, UNC, and device paths are not allowed.")
@@ -293,6 +307,11 @@ def _resolve_contained_path(
     for seg in segments:
         if seg in (".", ".."):
             raise WorkspacePathError("Parent or dot path traversal is not allowed.")
+        if os.name == "nt":
+            if ":" in seg:
+                raise WorkspacePathError("Alternate data streams and colon syntax are not allowed.")
+            if seg.endswith((".", " ")):
+                raise WorkspacePathError("Path segments ending with a dot or space are not allowed.")
 
     # Walk each component using lstat so symlinks/junctions are never traversed.
     current = root
