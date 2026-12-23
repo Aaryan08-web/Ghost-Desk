@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
-    "test": "node --experimental-strip-types --test tests/streaming.test.ts tests/workspace.test.ts && node --test tests/markdown.test.mjs",
+    "test": "node --experimental-strip-types --test tests/streaming.test.ts tests/workspace.test.ts tests/memory.test.ts && node --test tests/markdown.test.mjs",
     "build": "tsc -b && vite build",
     "tauri": "tauri",
     "desktop:dev": "tauri dev",

@@ -45,6 +45,9 @@ const EVENT_TYPE_OPTIONS = [
   'workspace_change_recovered',
   'workspace_change_interrupted',
   'workspace_change_failed',
+  'memory_created',
+  'memory_updated',
+  'memory_deleted',
 ]
 
 export function AuditView({ apiToken, apiFetch }: AuditViewProps) {

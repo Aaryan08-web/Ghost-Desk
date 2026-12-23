@@ -12,8 +12,8 @@ This plan is the execution checklist for the repository README. Milestones are s
 | 4 | Complete Desktop Chat Experience | Complete |
 | 5 | Hybrid AI Runtime & Resource Manager | Complete |
 | 6 | Safety Core, Permissions & Audit | Complete |
-| 7 | File & Software Project Intelligence | In Progress (M7.1–M7.4 complete) |
-| 8 | Persistent Memory & Personalization | Planned |
+| 7 | File & Software Project Intelligence | In Progress (M7.1–M7.4.5 complete) |
+| 8 | Persistent Memory & Personalization | In Progress (M8.1 complete) |
 | 9 | Voice, Integrations & Automation | Planned |
 | 10 | Release, Installer & Quality | Planned |
 
@@ -120,8 +120,7 @@ Completed on `main` (M6.1, M6.1.1, M6.1.2, M6.2, M6.2.1, M6.3, M6.3.1, M6.4.1, M
 - **Exit criteria:** Inspect -> propose diff -> approve exact change -> apply -> test -> audit works end-to-end.
 
 ### M8 — Persistent Memory & Personalization
-- Add user-controlled facts/preferences, search, pin/edit/delete/disable, and consent controls.
-- Keep memory separate from raw conversation history.
+- **M8.1 — Persistent Memory Foundation & User-Controlled Memory Management (Complete):** added SQLite migration v11 (`memory_items` table with per-principal uniqueness, size checks, and extended `tool_audit_events` CHECK constraint for `memory_created`, `memory_updated`, `memory_deleted`), `backend/app/core/memory.py` (`MemoryService` with principal isolation, LIKE-escaped parameterized search, targeted secret rejection, zero content logging/auditing), authenticated `GET/POST/PATCH/DELETE /api/memory` routes (`extra="forbid"`, server-derived principal), and desktop **Memory** view (`apps/desktop/src/MemoryView.tsx`). No automatic extraction, embeddings, cloud sync, or prompt injection exist yet.
 - **Exit criteria:** Memory persists across restarts and disabled/deleted memories are not injected into prompts.
 
 ### M9 — Voice, Integrations & Automation

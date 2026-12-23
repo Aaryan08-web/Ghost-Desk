@@ -555,6 +555,132 @@ def _apply_backup_identity_v10(db: sqlite3.Connection) -> None:
         db.execute("ALTER TABLE workspace_change_executions ADD COLUMN target_file_index_low INTEGER")
 
 
+def _apply_memory_items_and_audit_v11(db: sqlite3.Connection) -> None:
+    """Migration 11: add user-controlled memory_items table and memory audit events."""
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS memory_items (
+            memory_id TEXT PRIMARY KEY,
+            principal_id TEXT NOT NULL,
+            category TEXT NOT NULL CHECK(
+                category IN (
+                    'user_preference',
+                    'personal_context',
+                    'project_context',
+                    'workflow_preference',
+                    'technical_context'
+                )
+            ),
+            memory_key TEXT NOT NULL CHECK(length(memory_key) BETWEEN 1 AND 120),
+            content TEXT NOT NULL CHECK(length(content) BETWEEN 1 AND 4000),
+            source TEXT NOT NULL CHECK(source IN ('user_manual')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (principal_id, category, memory_key)
+        )"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_memory_items_principal_updated
+        ON memory_items (principal_id, updated_at DESC)"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_memory_items_principal_category
+        ON memory_items (principal_id, category, updated_at DESC)"""
+    )
+
+    # Safely rebuild tool_audit_events to extend event_type CHECK constraint.
+    db.execute("DROP TRIGGER IF EXISTS trg_tool_audit_events_no_update")
+    db.execute("DROP TRIGGER IF EXISTS trg_tool_audit_events_no_delete")
+    db.execute(
+        """CREATE TABLE tool_audit_events_v11 (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id TEXT NOT NULL UNIQUE,
+            event_type TEXT NOT NULL CHECK(
+                event_type IN (
+                    'approval_requested',
+                    'approval_approved',
+                    'approval_denied',
+                    'approval_expired',
+                    'approval_revoked',
+                    'approval_consumed',
+                    'emergency_stop_activated',
+                    'emergency_stop_cleared',
+                    'workspace_change_applied',
+                    'workspace_change_recovered',
+                    'workspace_change_interrupted',
+                    'workspace_change_failed',
+                    'memory_created',
+                    'memory_updated',
+                    'memory_deleted'
+                )
+            ),
+            occurred_at TEXT NOT NULL,
+            principal_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            approval_id TEXT,
+            tool_name TEXT,
+            tool_version TEXT,
+            risk_level TEXT CHECK(
+                risk_level IS NULL OR risk_level IN (
+                    'read_only',
+                    'reversible_write',
+                    'external_side_effect',
+                    'destructive'
+                )
+            ),
+            required_scopes_json TEXT NOT NULL,
+            action_digest TEXT,
+            prev_event_hash TEXT NOT NULL,
+            event_hash TEXT NOT NULL UNIQUE
+        )"""
+    )
+    db.execute(
+        """INSERT INTO tool_audit_events_v11 (
+            seq, event_id, event_type, occurred_at, principal_id, session_id,
+            approval_id, tool_name, tool_version, risk_level,
+            required_scopes_json, action_digest, prev_event_hash, event_hash
+        )
+        SELECT
+            seq, event_id, event_type, occurred_at, principal_id, session_id,
+            approval_id, tool_name, tool_version, risk_level,
+            required_scopes_json, action_digest, prev_event_hash, event_hash
+        FROM tool_audit_events
+        ORDER BY seq ASC"""
+    )
+    db.execute("DROP TABLE tool_audit_events")
+    db.execute("ALTER TABLE tool_audit_events_v11 RENAME TO tool_audit_events")
+
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_tool_audit_events_occurred_at
+        ON tool_audit_events (occurred_at DESC, seq DESC)"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_tool_audit_events_event_type
+        ON tool_audit_events (event_type, seq DESC)"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_tool_audit_events_approval_id
+        ON tool_audit_events (approval_id, seq ASC)"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_tool_audit_events_principal_session
+        ON tool_audit_events (principal_id, session_id, seq DESC)"""
+    )
+    db.execute(
+        """CREATE TRIGGER IF NOT EXISTS trg_tool_audit_events_no_update
+        BEFORE UPDATE ON tool_audit_events
+        BEGIN
+            SELECT RAISE(ABORT, 'tool_audit_events is append-only');
+        END"""
+    )
+    db.execute(
+        """CREATE TRIGGER IF NOT EXISTS trg_tool_audit_events_no_delete
+        BEFORE DELETE ON tool_audit_events
+        BEGIN
+            SELECT RAISE(ABORT, 'tool_audit_events is append-only');
+        END"""
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         version=1,
@@ -605,6 +731,11 @@ MIGRATIONS: tuple[Migration, ...] = (
         version=10,
         name="add_durable_backup_and_target_identity_columns",
         apply=_apply_backup_identity_v10,
+    ),
+    Migration(
+        version=11,
+        name="add_memory_items_and_extend_audit_types",
+        apply=_apply_memory_items_and_audit_v11,
     ),
 )
 

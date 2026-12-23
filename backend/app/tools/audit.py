@@ -52,6 +52,9 @@ class AuditEventType(str, Enum):
     WORKSPACE_CHANGE_RECOVERED = "workspace_change_recovered"
     WORKSPACE_CHANGE_INTERRUPTED = "workspace_change_interrupted"
     WORKSPACE_CHANGE_FAILED = "workspace_change_failed"
+    MEMORY_CREATED = "memory_created"
+    MEMORY_UPDATED = "memory_updated"
+    MEMORY_DELETED = "memory_deleted"
 
 
 def _require_utc_aware(value: datetime, *, field_name: str = "timestamp") -> datetime:

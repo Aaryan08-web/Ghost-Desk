@@ -19,6 +19,15 @@ from app.core.credentials import (
 )
 from app.core.database import connect
 from app.core.logging import get_logger
+from app.core.memory import (
+    MAX_MEMORY_CONTENT_LENGTH,
+    MAX_MEMORY_KEY_LENGTH,
+    MemoryCategory,
+    MemoryDuplicateError,
+    MemoryNotFoundError,
+    MemoryService,
+    MemoryValidationError,
+)
 from app.core.model_lifecycle import (
     LifecycleBusyError,
     assess_configured_model,
@@ -1411,3 +1420,130 @@ async def apply_approved_workspace_change(
             detail={"reason_code": exc.reason_code, "message": str(exc)},
         ) from exc
     return record.to_public_dict()
+
+
+class CreateMemoryRequest(BaseModel):
+    """Strict request body for manually creating a user-controlled memory."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    category: MemoryCategory
+    memory_key: str = Field(min_length=1, max_length=MAX_MEMORY_KEY_LENGTH)
+    content: str = Field(min_length=1, max_length=MAX_MEMORY_CONTENT_LENGTH)
+
+
+class UpdateMemoryRequest(BaseModel):
+    """Strict request body for updating an existing user-controlled memory."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    category: MemoryCategory | None = None
+    memory_key: str | None = Field(default=None, min_length=1, max_length=MAX_MEMORY_KEY_LENGTH)
+    content: str | None = Field(default=None, min_length=1, max_length=MAX_MEMORY_CONTENT_LENGTH)
+
+
+def get_memory_service() -> MemoryService:
+    return MemoryService()
+
+
+def _get_trusted_memory_principal() -> tuple[str, str]:
+    current = get_settings()
+    return "local_user", (current.ghost_instance_id or "local-session")
+
+
+@router.get("/memory")
+async def list_memories(
+    category: MemoryCategory | None = None,
+    query: str | None = None,
+    limit: int = 100,
+):
+    principal_id, _ = _get_trusted_memory_principal()
+    service = get_memory_service()
+    try:
+        records = service.list_memories(
+            principal_id=principal_id,
+            category=category,
+            query=query,
+            limit=limit,
+        )
+    except MemoryValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return [r.to_public_dict() for r in records]
+
+
+@router.get("/memory/{memory_id}")
+async def get_memory(memory_id: str):
+    principal_id, _ = _get_trusted_memory_principal()
+    service = get_memory_service()
+    try:
+        record = service.get_memory(principal_id=principal_id, memory_id=memory_id)
+    except MemoryNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Memory item not found.") from exc
+    return record.to_public_dict()
+
+
+@router.post("/memory", status_code=status.HTTP_201_CREATED)
+async def create_memory(request: CreateMemoryRequest):
+    principal_id, session_id = _get_trusted_memory_principal()
+    service = get_memory_service()
+    try:
+        record = service.create_memory(
+            principal_id=principal_id,
+            session_id=session_id,
+            category=request.category,
+            memory_key=request.memory_key,
+            content=request.content,
+        )
+    except MemoryDuplicateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except MemoryValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return record.to_public_dict()
+
+
+@router.patch("/memory/{memory_id}")
+async def update_memory(memory_id: str, request: UpdateMemoryRequest):
+    principal_id, session_id = _get_trusted_memory_principal()
+    service = get_memory_service()
+    try:
+        record = service.update_memory(
+            principal_id=principal_id,
+            session_id=session_id,
+            memory_id=memory_id,
+            category=request.category,
+            memory_key=request.memory_key,
+            content=request.content,
+        )
+    except MemoryNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Memory item not found.") from exc
+    except MemoryDuplicateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except MemoryValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return record.to_public_dict()
+
+
+@router.delete("/memory/{memory_id}")
+async def delete_memory(memory_id: str):
+    principal_id, session_id = _get_trusted_memory_principal()
+    service = get_memory_service()
+    try:
+        service.delete_memory(
+            principal_id=principal_id,
+            session_id=session_id,
+            memory_id=memory_id,
+        )
+    except MemoryNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Memory item not found.") from exc
+    return {"deleted": True, "memory_id": memory_id}
+
+
+@router.delete("/memory")
+async def delete_all_memories():
+    principal_id, session_id = _get_trusted_memory_principal()
+    service = get_memory_service()
+    deleted_count = service.delete_all_memories(
+        principal_id=principal_id,
+        session_id=session_id,
+    )
+    return {"deleted_count": deleted_count}

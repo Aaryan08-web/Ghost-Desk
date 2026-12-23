@@ -24,6 +24,7 @@ import {
 import { ApprovalsView, type EmergencyStopState } from './ApprovalsView'
 import { AuditView } from './AuditView'
 import { MarkdownMessage } from './MarkdownMessage'
+import { MemoryView } from './MemoryView'
 import { SettingsView, type SettingsSnapshot } from './SettingsView'
 import { WorkspaceView } from './WorkspaceView'
 import { parseSseStream } from './streaming'
@@ -83,7 +84,7 @@ function apiFetch(path: string, token: string, init?: RequestInit): Promise<Resp
 
 export default function App() {
   const [messages, setMessages] = useState<Message[]>([WELCOME_MESSAGE])
-  const [activeView, setActiveView] = useState<'assistant' | 'workspace' | 'approvals' | 'audit' | 'settings'>('assistant')
+  const [activeView, setActiveView] = useState<'assistant' | 'workspace' | 'memory' | 'approvals' | 'audit' | 'settings'>('assistant')
   const [text, setText] = useState('')
   const [provider, setProvider] = useState<'local' | 'cloud'>('local')
   const [conversationId, setConversationId] = useState<string>()
@@ -853,6 +854,14 @@ export default function App() {
       </button>
       <button
         type="button"
+        className={`nav navBtn${activeView === 'memory' ? ' active' : ''}`}
+        onClick={() => setActiveView('memory')}
+        aria-current={activeView === 'memory' ? 'page' : undefined}
+      >
+        <BrainCircuit size={17}/> Memory
+      </button>
+      <button
+        type="button"
         className={`nav navBtn${activeView === 'approvals' ? ' active' : ''}`}
         onClick={() => setActiveView('approvals')}
         aria-current={activeView === 'approvals' ? 'page' : undefined}
@@ -1066,6 +1075,11 @@ export default function App() {
           apiToken={getValidSession()?.api_token ?? null}
           apiFetch={apiFetch}
           onOpenApprovals={() => setActiveView('approvals')}
+        />
+      ) : activeView === 'memory' ? (
+        <MemoryView
+          apiToken={getValidSession()?.api_token ?? null}
+          apiFetch={apiFetch}
         />
       ) : activeView === 'approvals' ? (
         <ApprovalsView
