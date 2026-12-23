@@ -436,21 +436,24 @@ def test_crash_recovery_reconciles_applied_interrupted_and_conflict(tmp_path: Pa
     base_hash = _sha256_bytes(b"old\n")
     env1["target"].write_bytes(b"new\n")
     now_str = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    eid1 = "exec_recovery_0000001"
+    sname1 = f".ghost-stage-{eid1}.tmp"
     with connect(env1["db_path"]) as db:
         db.execute(
             """INSERT INTO workspace_change_executions (
                 execution_id, approval_id, tool_name, tool_version, action_digest,
                 workspace_id, proposal_id, change_index, relative_path, operation,
                 base_sha256, proposed_sha256, staging_name, state, created_at, updated_at
-            ) VALUES (?, ?, 'workspace.apply_proposal_change', '1.0', ?, ?, ?, 0, 'app.py', 'modify', ?, ?, '.ghost-stage-abc.tmp', 'staged', ?, ?)""",
+            ) VALUES (?, ?, 'workspace.apply_proposal_change', '1.0', ?, ?, ?, 0, 'app.py', 'modify', ?, ?, ?, 'staged', ?, ?)""",
             (
-                "exec-1",
+                eid1,
                 env1["approval"].approval_id,
                 env1["approval"].action_digest,
                 env1["ws"].workspace_id,
                 env1["prop"].proposal_id,
                 base_hash,
                 proposed_hash,
+                sname1,
                 now_str,
                 now_str,
             ),
@@ -463,7 +466,9 @@ def test_crash_recovery_reconciles_applied_interrupted_and_conflict(tmp_path: Pa
 
     # 2. Interrupted modify with base hash intact -> interrupted (does NOT auto-apply).
     env2 = _setup_env(tmp_path / "r2", operation="modify", initial_content="old\n", proposed_content="new\n")
-    stage_file = env2["root"] / ".ghost-stage-xyz.tmp"
+    eid2 = "exec_recovery_0000002"
+    sname2 = f".ghost-stage-{eid2}.tmp"
+    stage_file = env2["root"] / sname2
     stage_file.write_bytes(b"new\n")
     with connect(env2["db_path"]) as db:
         db.execute(
@@ -471,15 +476,16 @@ def test_crash_recovery_reconciles_applied_interrupted_and_conflict(tmp_path: Pa
                 execution_id, approval_id, tool_name, tool_version, action_digest,
                 workspace_id, proposal_id, change_index, relative_path, operation,
                 base_sha256, proposed_sha256, staging_name, state, created_at, updated_at
-            ) VALUES (?, ?, 'workspace.apply_proposal_change', '1.0', ?, ?, ?, 0, 'app.py', 'modify', ?, ?, '.ghost-stage-xyz.tmp', 'staged', ?, ?)""",
+            ) VALUES (?, ?, 'workspace.apply_proposal_change', '1.0', ?, ?, ?, 0, 'app.py', 'modify', ?, ?, ?, 'staged', ?, ?)""",
             (
-                "exec-2",
+                eid2,
                 env2["approval"].approval_id,
                 env2["approval"].action_digest,
                 env2["ws"].workspace_id,
                 env2["prop"].proposal_id,
                 base_hash,
                 proposed_hash,
+                sname2,
                 now_str,
                 now_str,
             ),
@@ -491,20 +497,23 @@ def test_crash_recovery_reconciles_applied_interrupted_and_conflict(tmp_path: Pa
 
     # 3. Interrupted create absent -> interrupted.
     env3 = _setup_env(tmp_path / "r3", rel_path="new.txt", initial_content=None, proposed_content="hi\n", operation="create")
+    eid3 = "exec_recovery_0000003"
+    sname3 = f".ghost-stage-{eid3}.tmp"
     with connect(env3["db_path"]) as db:
         db.execute(
             """INSERT INTO workspace_change_executions (
                 execution_id, approval_id, tool_name, tool_version, action_digest,
                 workspace_id, proposal_id, change_index, relative_path, operation,
                 base_sha256, proposed_sha256, staging_name, state, created_at, updated_at
-            ) VALUES (?, ?, 'workspace.apply_proposal_change', '1.0', ?, ?, ?, 0, 'new.txt', 'create', NULL, ?, NULL, 'reserved', ?, ?)""",
+            ) VALUES (?, ?, 'workspace.apply_proposal_change', '1.0', ?, ?, ?, 0, 'new.txt', 'create', NULL, ?, ?, 'reserved', ?, ?)""",
             (
-                "exec-3",
+                eid3,
                 env3["approval"].approval_id,
                 env3["approval"].action_digest,
                 env3["ws"].workspace_id,
                 env3["prop"].proposal_id,
                 _sha256_bytes(b"hi\n"),
+                sname3,
                 now_str,
                 now_str,
             ),
@@ -516,21 +525,24 @@ def test_crash_recovery_reconciles_applied_interrupted_and_conflict(tmp_path: Pa
     # 4. Unexpected target content -> conflict without overwriting.
     env4 = _setup_env(tmp_path / "r4", operation="modify", initial_content="old\n", proposed_content="new\n")
     env4["target"].write_bytes(b"user edited meanwhile\n")
+    eid4 = "exec_recovery_0000004"
+    sname4 = f".ghost-stage-{eid4}.tmp"
     with connect(env4["db_path"]) as db:
         db.execute(
             """INSERT INTO workspace_change_executions (
                 execution_id, approval_id, tool_name, tool_version, action_digest,
                 workspace_id, proposal_id, change_index, relative_path, operation,
                 base_sha256, proposed_sha256, staging_name, state, created_at, updated_at
-            ) VALUES (?, ?, 'workspace.apply_proposal_change', '1.0', ?, ?, ?, 0, 'app.py', 'modify', ?, ?, NULL, 'staged', ?, ?)""",
+            ) VALUES (?, ?, 'workspace.apply_proposal_change', '1.0', ?, ?, ?, 0, 'app.py', 'modify', ?, ?, ?, 'staged', ?, ?)""",
             (
-                "exec-4",
+                eid4,
                 env4["approval"].approval_id,
                 env4["approval"].action_digest,
                 env4["ws"].workspace_id,
                 env4["prop"].proposal_id,
                 base_hash,
                 proposed_hash,
+                sname4,
                 now_str,
                 now_str,
             ),

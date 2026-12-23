@@ -291,6 +291,11 @@ class ApprovalService:
         self._timeout = timeout
         self._busy_timeout_ms = busy_timeout_ms
 
+    @property
+    def registry(self) -> ToolRegistry:
+        """Read-only reference to the trusted frozen ToolRegistry instance."""
+        return self._registry
+
     def _open_tx(self) -> sqlite3.Connection:
         path = _resolve_db_path(self._db_path)
         return _open_connection(

@@ -1349,9 +1349,10 @@ class ApplyApprovedChangeRequest(BaseModel):
 
 
 def get_execution_service() -> WorkspaceExecutionService:
+    approval_service = get_approval_service()
     return WorkspaceExecutionService(
-        registry=build_default_registry(),
-        approval_service=get_approval_service(),
+        registry=approval_service.registry,
+        approval_service=approval_service,
         proposal_service=get_proposal_service(),
         workspace_service=get_workspace_service(),
     )
