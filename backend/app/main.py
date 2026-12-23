@@ -37,6 +37,23 @@ async def lifespan(app: FastAPI):
         )
         raise
 
+    try:
+        from app.tools import ApprovalService, WorkspaceExecutionService, build_default_registry
+
+        registry = build_default_registry()
+        recovered = WorkspaceExecutionService(
+            registry=registry,
+            approval_service=ApprovalService(registry),
+        ).recover_incomplete_executions()
+        if recovered:
+            logger.info("workspace_execution_recovery_completed count=%s", len(recovered))
+    except Exception as exc:
+        logger.error(
+            "workspace_execution_recovery_failed error_type=%s",
+            exc.__class__.__name__,
+        )
+        raise
+
     logger.info(
         "backend_ready instance_id_set=%s auth_configured=%s",
         bool(current_settings.ghost_instance_id),

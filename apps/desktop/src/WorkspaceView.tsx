@@ -138,7 +138,65 @@ export function WorkspaceView({ apiToken, apiFetch, onOpenApprovals }: Workspace
   const [proposals, setProposals] = useState<ProposalRecord[]>([])
   const [proposalBusyId, setProposalBusyId] = useState<string | null>(null)
   const [changeApprovals, setChangeApprovals] = useState<Record<string, { approval_id: string; status: string }>>({})
+  const [changeExecutions, setChangeExecutions] = useState<Record<string, { execution_id: string; state: string; reason_code: string | null }>>({})
   const [requestingKey, setRequestingKey] = useState<string | null>(null)
+  const [confirmApplyKey, setConfirmApplyKey] = useState<string | null>(null)
+  const [applyingKey, setApplyingKey] = useState<string | null>(null)
+
+  const refreshApprovalAndExecutionState = useCallback(async () => {
+    if (!apiToken) return
+    try {
+      const [apprResp, execResp] = await Promise.all([
+        apiFetch('/approvals?limit=200', apiToken),
+        apiFetch('/workspaces/executions?limit=200', apiToken),
+      ])
+      if (apprResp.ok) {
+        const rows = (await apprResp.json()) as Array<{
+          approval_id: string
+          tool_name: string
+          status: string
+          arguments?: { proposal_id?: string; change_index?: number }
+        }>
+        const nextApprovals: Record<string, { approval_id: string; status: string }> = {}
+        for (const row of rows) {
+          if (
+            row.tool_name === 'workspace.apply_proposal_change' &&
+            typeof row.arguments?.proposal_id === 'string' &&
+            typeof row.arguments?.change_index === 'number'
+          ) {
+            const key = `${row.arguments.proposal_id}:${row.arguments.change_index}`
+            if (!nextApprovals[key]) {
+              nextApprovals[key] = { approval_id: row.approval_id, status: row.status }
+            }
+          }
+        }
+        setChangeApprovals(nextApprovals)
+      }
+      if (execResp.ok) {
+        const rows = (await execResp.json()) as Array<{
+          execution_id: string
+          proposal_id: string
+          change_index: number
+          state: string
+          reason_code: string | null
+        }>
+        const nextExecs: Record<string, { execution_id: string; state: string; reason_code: string | null }> = {}
+        for (const row of rows) {
+          const key = `${row.proposal_id}:${row.change_index}`
+          if (!nextExecs[key]) {
+            nextExecs[key] = {
+              execution_id: row.execution_id,
+              state: row.state,
+              reason_code: row.reason_code ?? null,
+            }
+          }
+        }
+        setChangeExecutions(nextExecs)
+      }
+    } catch {
+      // Non-blocking refresh failure.
+    }
+  }, [apiToken, apiFetch])
 
   async function handleRequestChangeApproval(proposalId: string, changeIndex: number) {
     if (!apiToken || requestingKey) return
@@ -161,7 +219,7 @@ export function WorkspaceView({ apiToken, apiFetch, onOpenApprovals }: Workspace
       }))
       setFeedback({
         ok: true,
-        message: 'Exact-action approval requested. Approving it does not modify files yet.',
+        message: 'Exact-action approval requested. Approving it does not apply changes automatically.',
       })
     } catch (err) {
       setFeedback({
@@ -170,6 +228,56 @@ export function WorkspaceView({ apiToken, apiFetch, onOpenApprovals }: Workspace
       })
     } finally {
       setRequestingKey(null)
+    }
+  }
+
+  async function handleApplyApprovedChange(proposalId: string, changeIndex: number, approvalId: string) {
+    if (!apiToken || applyingKey) return
+    const key = `${proposalId}:${changeIndex}`
+    setApplyingKey(key)
+    setConfirmApplyKey(null)
+    setFeedback(null)
+    try {
+      const resp = await apiFetch(
+        `/workspaces/proposals/${encodeURIComponent(proposalId)}/changes/${changeIndex}/apply`,
+        apiToken,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ approval_id: approvalId }),
+        },
+      )
+      const body = await resp.json().catch(() => null)
+      if (!resp.ok) {
+        throw new Error(body?.detail?.message || body?.detail || `HTTP ${resp.status}`)
+      }
+      setChangeExecutions(prev => ({
+        ...prev,
+        [key]: {
+          execution_id: String(body.execution_id),
+          state: String(body.state),
+          reason_code: body.reason_code ? String(body.reason_code) : null,
+        },
+      }))
+      setFeedback({
+        ok: body.state === 'applied',
+        message:
+          body.state === 'applied'
+            ? `Change applied safely (execution ${String(body.execution_id).slice(0, 10)}…).`
+            : `Execution ended with state: ${String(body.state)}.`,
+      })
+      await refreshApprovalAndExecutionState()
+      if (selectedId) {
+        await loadProposals(selectedId)
+      }
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        message: `Could not apply change: ${err instanceof Error ? err.message : 'Unknown error'}`,
+      })
+      await refreshApprovalAndExecutionState()
+    } finally {
+      setApplyingKey(null)
     }
   }
 
@@ -188,11 +296,14 @@ export function WorkspaceView({ apiToken, apiFetch, onOpenApprovals }: Workspace
   useEffect(() => {
     if (selectedId && apiToken) {
       void loadProposals(selectedId)
+      void refreshApprovalAndExecutionState()
     } else {
       setProposals([])
       setSelectedFiles([])
+      setChangeApprovals({})
+      setChangeExecutions({})
     }
-  }, [selectedId, apiToken, loadProposals])
+  }, [selectedId, apiToken, loadProposals, refreshApprovalAndExecutionState])
 
   function toggleFileSelection(relPath: string) {
     setSelectedFiles(prev =>
@@ -770,6 +881,11 @@ export function WorkspaceView({ apiToken, apiFetch, onOpenApprovals }: Workspace
               {prop.plan.changes.map((ch, idx) => {
                 const approvalKey = `${prop.proposal_id}:${idx}`
                 const reqApproval = changeApprovals[approvalKey]
+                const execRecord = changeExecutions[approvalKey]
+                const canApply =
+                  !prop.stale &&
+                  reqApproval?.status === 'approved' &&
+                  !execRecord
                 return (
                 <div key={`${prop.proposal_id}-${ch.path}`} style={{ marginTop: '10px' }}>
                   <div className="settingsMuted">
@@ -791,20 +907,55 @@ export function WorkspaceView({ apiToken, apiFetch, onOpenApprovals }: Workspace
                       )
                     })}
                   </pre>
-                  {prop.status === 'accepted' && !prop.stale && (
-                    <div className="settingsActions" style={{ marginTop: '6px' }}>
-                      {reqApproval ? (
+                  {(prop.status === 'accepted' || reqApproval || execRecord) && (
+                    <div className="settingsActions" style={{ marginTop: '6px', flexWrap: 'wrap' }}>
+                      {execRecord ? (
+                        <span className="settingsMuted">
+                          Execution <code>{execRecord.execution_id.slice(0, 10)}…</code> — state: <b>{execRecord.state}</b>
+                          {execRecord.reason_code ? ` (${execRecord.reason_code})` : ''}
+                        </span>
+                      ) : reqApproval ? (
                         <>
                           <span className="settingsMuted">
-                            Approval <code>{reqApproval.approval_id.slice(0, 10)}…</code> ({reqApproval.status}) — does not apply file changes yet.
+                            Approval <code>{reqApproval.approval_id.slice(0, 10)}…</code> ({reqApproval.status})
                           </span>
+                          {canApply && confirmApplyKey === approvalKey ? (
+                            <>
+                              <span className="settingsMuted">Apply only <code>{ch.path}</code>?</span>
+                              <button
+                                type="button"
+                                className="settingsBtn primary"
+                                disabled={applyingKey === approvalKey}
+                                onClick={() => { void handleApplyApprovedChange(prop.proposal_id, idx, reqApproval.approval_id) }}
+                              >
+                                <CheckCircle2 size={13}/> {applyingKey === approvalKey ? 'Applying…' : 'Confirm Apply'}
+                              </button>
+                              <button
+                                type="button"
+                                className="settingsBtn"
+                                disabled={applyingKey === approvalKey}
+                                onClick={() => setConfirmApplyKey(null)}
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : canApply ? (
+                            <button
+                              type="button"
+                              className="settingsBtn primary"
+                              disabled={applyingKey !== null}
+                              onClick={() => setConfirmApplyKey(approvalKey)}
+                            >
+                              <CheckCircle2 size={13}/> Apply Approved Change
+                            </button>
+                          ) : null}
                           {onOpenApprovals && (
                             <button type="button" className="settingsBtn" onClick={onOpenApprovals}>
                               <ShieldCheck size={13}/> Open Approvals
                             </button>
                           )}
                         </>
-                      ) : (
+                      ) : !prop.stale && prop.status === 'accepted' ? (
                         <button
                           type="button"
                           className="settingsBtn"
@@ -813,7 +964,7 @@ export function WorkspaceView({ apiToken, apiFetch, onOpenApprovals }: Workspace
                         >
                           <ShieldCheck size={13}/> {requestingKey === approvalKey ? 'Requesting…' : 'Request Approval'}
                         </button>
-                      )}
+                      ) : null}
                     </div>
                   )}
                 </div>

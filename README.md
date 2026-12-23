@@ -300,6 +300,15 @@ M7.3 connects accepted M7.2 proposals to M6's exact-action approval system **wit
 - **Per-file exact-action binding:** `POST /api/workspaces/proposals/{proposal_id}/changes/{change_index}/approval` revalidates that the proposal is `accepted` and fresh, rechecks workspace containment/ADS/reparse-point rules, verifies base and proposed SHA-256 hashes, rejects duplicate active approvals for the same target, and creates a separate M6 `pending` approval through `ApprovalService` (blocked while emergency stop is active).
 - **Still no disk writes:** generating a proposal, accepting a plan, requesting approval, and approving in **Approvals** do **not** modify or create workspace files. Approval-bound file application belongs to M7.4.
 
+## Approval-Bound Workspace File Application (M7.4)
+
+GHOST applies **exactly one** previously proposed, accepted, and M6-approved file change (`modify` or `create`) through `WorkspaceExecutionService` (`backend/app/tools/execution.py`), backed by SQLite migration v8 (`workspace_change_executions` journal table and extended `tool_audit_events` CHECK constraint).
+
+- **Independent verification & atomic consumption:** `apply_approved_change()` re-verifies approval status, tool/version, principal/session, action digest, proposal acceptance, freshness, workspace allowlist, containment, ADS/reparse-point safety, and file hashes independently. It atomically consumes the approval, inserts the execution reservation, and appends `approval_consumed` inside one SQLite `BEGIN IMMEDIATE` transaction.
+- **Durable staging & atomic replacement/creation:** stages content in the target directory with `O_CREAT | O_EXCL`, `flush()`, `os.fsync()`, and SHA-256 verification before holding a fresh `BEGIN IMMEDIATE` transaction (re-checking emergency stop) across the short atomic operation (`ReplaceFileW` for `modify` preserving NTFS metadata; `MoveFileExW(..., 0)` for atomic no-overwrite `create`).
+- **Crash recovery:** `lifespan()` runs idempotent `recover_incomplete_executions()` on startup to reconcile already-applied writes (`workspace_change_recovered`), mark incomplete writes `interrupted` without auto-applying them (`workspace_change_interrupted`), and flag unexpected user edits as `conflict` without overwriting them.
+- **Strict API & UI boundaries:** `POST /api/workspaces/proposals/{proposal_id}/changes/{change_index}/apply` accepts only `{"approval_id": "..."}` (`extra="forbid"`). **Workspace** shows **Apply Approved Change** only when the approval is `approved` and the proposal is not stale, with an explicit inline confirmation before applying. Approving an action never triggers execution automatically. No shell commands, test execution, file deletion, or multi-file batch application exist in M7.4.
+
 ## Configure AI
 
 Copy `backend/.env.example` to `backend/.env` (created automatically by `scripts/install.ps1`) and adjust as needed:

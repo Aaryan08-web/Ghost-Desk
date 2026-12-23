@@ -745,6 +745,120 @@ class ApprovalService:
 
         return updated_rec
 
+    def _consume_approved_action_in_tx(
+        self,
+        db: sqlite3.Connection,
+        *,
+        approval_id: str,
+        expected_action_digest: str,
+        principal_id: str,
+        session_id: str,
+        now_str: str,
+    ) -> ApprovalConsumeResult:
+        """Consume an approved record inside the caller's open ``BEGIN IMMEDIATE`` tx.
+
+        Does NOT commit or close ``db``. Callers must commit or roll back atomically
+        alongside any paired journal reservation.
+        """
+        if is_emergency_stop_active_in_tx(db):
+            return ApprovalConsumeResult(
+                ok=False,
+                reason_code="emergency_stop_active",
+                message="Emergency stop is active; approval consumption is blocked.",
+            )
+        self._expire_overdue_in_tx(db, now_str)
+        existing = db.execute(
+            "SELECT * FROM tool_approvals WHERE approval_id = ?",
+            (approval_id,),
+        ).fetchone()
+        if existing is None:
+            return ApprovalConsumeResult(
+                ok=False,
+                reason_code="not_found",
+                message="Approval record not found.",
+            )
+
+        current_status = str(existing["status"])
+        if current_status != ApprovalStatus.APPROVED.value:
+            return ApprovalConsumeResult(
+                ok=False,
+                reason_code=f"invalid_status_{current_status}",
+                message=f"Approval is not consumable in status '{current_status}'.",
+            )
+
+        stored_digest = str(existing["action_digest"])
+        if not isinstance(expected_action_digest, str) or not secrets.compare_digest(
+            stored_digest, expected_action_digest
+        ):
+            return ApprovalConsumeResult(
+                ok=False,
+                reason_code="action_digest_mismatch",
+                message="Approval digest does not match the expected exact action.",
+            )
+
+        if (
+            str(existing["principal_id"]) != principal_id
+            or str(existing["session_id"]) != session_id
+        ):
+            return ApprovalConsumeResult(
+                ok=False,
+                reason_code="context_mismatch",
+                message="Approval principal or session does not match.",
+            )
+
+        cursor = db.execute(
+            """UPDATE tool_approvals
+               SET status = ?, consumed_at = ?
+               WHERE approval_id = ?
+                 AND status = ?
+                 AND expires_at > ?
+                 AND action_digest = ?
+                 AND principal_id = ?
+                 AND session_id = ?""",
+            (
+                ApprovalStatus.CONSUMED.value,
+                now_str,
+                approval_id,
+                ApprovalStatus.APPROVED.value,
+                now_str,
+                expected_action_digest,
+                principal_id,
+                session_id,
+            ),
+        )
+        if cursor.rowcount != 1:
+            return ApprovalConsumeResult(
+                ok=False,
+                reason_code="consume_conflict",
+                message="Approval could not be consumed atomically.",
+            )
+
+        updated = db.execute(
+            "SELECT * FROM tool_approvals WHERE approval_id = ?",
+            (approval_id,),
+        ).fetchone()
+        assert updated is not None
+        updated_rec = _row_to_record(updated)
+        append_audit_event_in_tx(
+            db,
+            event_type=AuditEventType.APPROVAL_CONSUMED,
+            occurred_at=now_str,
+            principal_id=updated_rec.principal_id,
+            session_id=updated_rec.session_id,
+            approval_id=updated_rec.approval_id,
+            tool_name=updated_rec.tool_name,
+            tool_version=updated_rec.tool_version,
+            risk_level=updated_rec.risk_level,
+            required_scopes=updated_rec.required_scopes,
+            action_digest=updated_rec.action_digest,
+        )
+        return ApprovalConsumeResult(
+            ok=True,
+            reason_code="consumed",
+            message="Approval consumed (single-use only; no tool execution performed).",
+            approval=updated_rec,
+        )
+
     def consume_approved_action(
         self,
         *,
@@ -756,124 +870,30 @@ class ApprovalService:
     ) -> ApprovalConsumeResult:
         """Atomically consume a single ``approved`` record for the exact action.
 
-        Intended for internal future execution integration only. Never invokes
-        or executes a tool. Uses SQLite ``BEGIN IMMEDIATE`` plus a conditional
-        ``UPDATE`` so concurrent attempts yield at most one success.
+        Uses SQLite ``BEGIN IMMEDIATE`` plus a conditional ``UPDATE`` so
+        concurrent attempts yield at most one success.
         """
         current_time = utc_now() if now is None else _require_utc_aware(now, field_name="now")
         now_str = _format_utc(current_time)
         db = self._open_tx()
         try:
             db.execute("BEGIN IMMEDIATE")
-            if is_emergency_stop_active_in_tx(db):
-                db.execute("COMMIT")
-                return ApprovalConsumeResult(
-                    ok=False,
-                    reason_code="emergency_stop_active",
-                    message="Emergency stop is active; approval consumption is blocked.",
-                )
-            self._expire_overdue_in_tx(db, now_str)
-            existing = db.execute(
-                "SELECT * FROM tool_approvals WHERE approval_id = ?",
-                (approval_id,),
-            ).fetchone()
-            if existing is None:
-                db.execute("COMMIT")
-                return ApprovalConsumeResult(
-                    ok=False,
-                    reason_code="not_found",
-                    message="Approval record not found.",
-                )
-
-            current_status = str(existing["status"])
-            if current_status != ApprovalStatus.APPROVED.value:
-                db.execute("COMMIT")
-                return ApprovalConsumeResult(
-                    ok=False,
-                    reason_code=f"invalid_status_{current_status}",
-                    message=f"Approval is not consumable in status '{current_status}'.",
-                )
-
-            stored_digest = str(existing["action_digest"])
-            if not isinstance(expected_action_digest, str) or not secrets.compare_digest(
-                stored_digest, expected_action_digest
-            ):
-                db.execute("COMMIT")
-                return ApprovalConsumeResult(
-                    ok=False,
-                    reason_code="action_digest_mismatch",
-                    message="Approval digest does not match the expected exact action.",
-                )
-
-            if (
-                str(existing["principal_id"]) != principal_id
-                or str(existing["session_id"]) != session_id
-            ):
-                db.execute("COMMIT")
-                return ApprovalConsumeResult(
-                    ok=False,
-                    reason_code="context_mismatch",
-                    message="Approval principal or session does not match.",
-                )
-
-            cursor = db.execute(
-                """UPDATE tool_approvals
-                   SET status = ?, consumed_at = ?
-                   WHERE approval_id = ?
-                     AND status = ?
-                     AND expires_at > ?
-                     AND action_digest = ?
-                     AND principal_id = ?
-                     AND session_id = ?""",
-                (
-                    ApprovalStatus.CONSUMED.value,
-                    now_str,
-                    approval_id,
-                    ApprovalStatus.APPROVED.value,
-                    now_str,
-                    expected_action_digest,
-                    principal_id,
-                    session_id,
-                ),
-            )
-            if cursor.rowcount != 1:
-                db.execute("ROLLBACK")
-                return ApprovalConsumeResult(
-                    ok=False,
-                    reason_code="consume_conflict",
-                    message="Approval could not be consumed atomically.",
-                )
-
-            updated = db.execute(
-                "SELECT * FROM tool_approvals WHERE approval_id = ?",
-                (approval_id,),
-            ).fetchone()
-            assert updated is not None
-            updated_rec = _row_to_record(updated)
-            append_audit_event_in_tx(
+            result = self._consume_approved_action_in_tx(
                 db,
-                event_type=AuditEventType.APPROVAL_CONSUMED,
-                occurred_at=now_str,
-                principal_id=updated_rec.principal_id,
-                session_id=updated_rec.session_id,
-                approval_id=updated_rec.approval_id,
-                tool_name=updated_rec.tool_name,
-                tool_version=updated_rec.tool_version,
-                risk_level=updated_rec.risk_level,
-                required_scopes=updated_rec.required_scopes,
-                action_digest=updated_rec.action_digest,
+                approval_id=approval_id,
+                expected_action_digest=expected_action_digest,
+                principal_id=principal_id,
+                session_id=session_id,
+                now_str=now_str,
             )
-            db.execute("COMMIT")
+            if result.ok or result.reason_code.startswith("invalid_status_expired"):
+                db.execute("COMMIT")
+            else:
+                db.execute("COMMIT")
+            return result
         except BaseException:
             if db.in_transaction:
                 db.execute("ROLLBACK")
             raise
         finally:
             db.close()
-
-        return ApprovalConsumeResult(
-            ok=True,
-            reason_code="consumed",
-            message="Approval consumed (single-use only; no tool execution performed).",
-            approval=updated_rec,
-        )

@@ -38,7 +38,7 @@ AUDIT_EVENT_ID_BYTES = 18
 
 
 class AuditEventType(str, Enum):
-    """Allowlisted audit event types for safety and approval lifecycle (no execution yet)."""
+    """Allowlisted audit event types for safety, approval, and workspace execution."""
 
     APPROVAL_REQUESTED = "approval_requested"
     APPROVAL_APPROVED = "approval_approved"
@@ -48,6 +48,10 @@ class AuditEventType(str, Enum):
     APPROVAL_CONSUMED = "approval_consumed"
     EMERGENCY_STOP_ACTIVATED = "emergency_stop_activated"
     EMERGENCY_STOP_CLEARED = "emergency_stop_cleared"
+    WORKSPACE_CHANGE_APPLIED = "workspace_change_applied"
+    WORKSPACE_CHANGE_RECOVERED = "workspace_change_recovered"
+    WORKSPACE_CHANGE_INTERRUPTED = "workspace_change_interrupted"
+    WORKSPACE_CHANGE_FAILED = "workspace_change_failed"
 
 
 def _require_utc_aware(value: datetime, *, field_name: str = "timestamp") -> datetime:

@@ -68,6 +68,9 @@ from app.tools import (
     EmergencyStopConfirmationError,
     EmergencyStopService,
     EmergencyStopStateError,
+    ExecutionConflictError,
+    ExecutionError,
+    ExecutionVerificationError,
     MAX_APPROVAL_TTL_SECONDS,
     PermissionScope,
     PolicyContext,
@@ -80,6 +83,7 @@ from app.tools import (
     ProposalValidationError,
     WorkspaceDisabledError,
     WorkspaceDuplicateError,
+    WorkspaceExecutionService,
     WorkspaceNotFoundError,
     WorkspacePathError,
     WorkspacePreviewError,
@@ -1332,5 +1336,77 @@ async def request_proposal_change_approval(proposal_id: str, change_index: int):
                 "reason_code": exc.decision.reason_code.value,
                 "message": exc.decision.message,
             },
+        ) from exc
+    return record.to_public_dict()
+
+
+class ApplyApprovedChangeRequest(BaseModel):
+    """Strict request body for applying exactly one approved workspace change."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    approval_id: str = Field(min_length=1, max_length=128)
+
+
+def get_execution_service() -> WorkspaceExecutionService:
+    return WorkspaceExecutionService(
+        registry=build_default_registry(),
+        approval_service=get_approval_service(),
+        proposal_service=get_proposal_service(),
+        workspace_service=get_workspace_service(),
+    )
+
+
+@router.get("/workspaces/executions")
+async def list_workspace_executions(proposal_id: str | None = None, limit: int = 100):
+    bounded_limit = max(1, min(limit, 500))
+    service = get_execution_service()
+    records = service.list_executions(proposal_id=proposal_id, limit=bounded_limit)
+    return [r.to_public_dict() for r in records]
+
+
+@router.post("/workspaces/proposals/{proposal_id}/changes/{change_index}/apply")
+async def apply_approved_workspace_change(
+    proposal_id: str,
+    change_index: int,
+    request: ApplyApprovedChangeRequest,
+):
+    """Apply exactly one previously proposed, accepted, and approved change."""
+    service = get_execution_service()
+    context = _build_trusted_proposal_approval_context()
+    try:
+        record = service.apply_approved_change(
+            approval_id=request.approval_id,
+            proposal_id=proposal_id,
+            change_index=change_index,
+            principal_id=context.principal_id,
+            session_id=context.session_id,
+        )
+    except EmergencyStopActiveError as exc:
+        raise HTTPException(
+            status_code=423,
+            detail={"reason_code": exc.reason_code, "message": str(exc)},
+        ) from exc
+    except (ExecutionConflictError, ProposalStaleError, ProposalStateError) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"reason_code": getattr(exc, "reason_code", "conflict"), "message": str(exc)},
+        ) from exc
+    except ExecutionVerificationError as exc:
+        code = 404 if exc.reason_code in ("approval_not_found", "proposal_not_found") else 403
+        raise HTTPException(
+            status_code=code,
+            detail={"reason_code": exc.reason_code, "message": str(exc)},
+        ) from exc
+    except (ProposalNotFoundError, WorkspaceNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except WorkspaceDisabledError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (WorkspacePathError, ProposalValidationError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ExecutionError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail={"reason_code": exc.reason_code, "message": str(exc)},
         ) from exc
     return record.to_public_dict()

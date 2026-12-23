@@ -387,6 +387,144 @@ def _apply_workspace_proposals_table(db: sqlite3.Connection) -> None:
     )
 
 
+def _apply_workspace_executions_and_audit_v8(db: sqlite3.Connection) -> None:
+    """Migration 8: add execution journal table and extend audit event types."""
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS workspace_change_executions (
+            execution_id TEXT PRIMARY KEY,
+            approval_id TEXT NOT NULL UNIQUE,
+            tool_name TEXT NOT NULL,
+            tool_version TEXT NOT NULL,
+            action_digest TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            proposal_id TEXT NOT NULL,
+            change_index INTEGER NOT NULL CHECK (change_index >= 0),
+            relative_path TEXT NOT NULL,
+            operation TEXT NOT NULL CHECK (operation IN ('modify', 'create')),
+            base_sha256 TEXT CHECK (
+                (operation = 'modify' AND base_sha256 IS NOT NULL AND length(base_sha256) = 64)
+                OR (operation = 'create' AND base_sha256 IS NULL)
+            ),
+            proposed_sha256 TEXT NOT NULL CHECK (length(proposed_sha256) = 64),
+            staging_name TEXT,
+            state TEXT NOT NULL CHECK (
+                state IN (
+                    'reserved',
+                    'staged',
+                    'applied',
+                    'interrupted',
+                    'conflict',
+                    'recovery_required',
+                    'failed'
+                )
+            ),
+            reason_code TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            staged_at TEXT,
+            completed_at TEXT
+        )"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_workspace_change_executions_state
+        ON workspace_change_executions (state, updated_at)"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_workspace_change_executions_proposal
+        ON workspace_change_executions (proposal_id, change_index)"""
+    )
+
+    # Rebuild tool_audit_events safely to extend event_type CHECK constraint.
+    db.execute("DROP TRIGGER IF EXISTS trg_tool_audit_events_no_update")
+    db.execute("DROP TRIGGER IF EXISTS trg_tool_audit_events_no_delete")
+    db.execute(
+        """CREATE TABLE tool_audit_events_v8 (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id TEXT NOT NULL UNIQUE,
+            event_type TEXT NOT NULL CHECK(
+                event_type IN (
+                    'approval_requested',
+                    'approval_approved',
+                    'approval_denied',
+                    'approval_expired',
+                    'approval_revoked',
+                    'approval_consumed',
+                    'emergency_stop_activated',
+                    'emergency_stop_cleared',
+                    'workspace_change_applied',
+                    'workspace_change_recovered',
+                    'workspace_change_interrupted',
+                    'workspace_change_failed'
+                )
+            ),
+            occurred_at TEXT NOT NULL,
+            principal_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            approval_id TEXT,
+            tool_name TEXT,
+            tool_version TEXT,
+            risk_level TEXT CHECK(
+                risk_level IS NULL OR risk_level IN (
+                    'read_only',
+                    'reversible_write',
+                    'external_side_effect',
+                    'destructive'
+                )
+            ),
+            required_scopes_json TEXT NOT NULL,
+            action_digest TEXT,
+            prev_event_hash TEXT NOT NULL,
+            event_hash TEXT NOT NULL UNIQUE
+        )"""
+    )
+    db.execute(
+        """INSERT INTO tool_audit_events_v8 (
+            seq, event_id, event_type, occurred_at, principal_id, session_id,
+            approval_id, tool_name, tool_version, risk_level,
+            required_scopes_json, action_digest, prev_event_hash, event_hash
+        )
+        SELECT
+            seq, event_id, event_type, occurred_at, principal_id, session_id,
+            approval_id, tool_name, tool_version, risk_level,
+            required_scopes_json, action_digest, prev_event_hash, event_hash
+        FROM tool_audit_events
+        ORDER BY seq ASC"""
+    )
+    db.execute("DROP TABLE tool_audit_events")
+    db.execute("ALTER TABLE tool_audit_events_v8 RENAME TO tool_audit_events")
+
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_tool_audit_events_occurred_at
+        ON tool_audit_events (occurred_at DESC, seq DESC)"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_tool_audit_events_event_type
+        ON tool_audit_events (event_type, seq DESC)"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_tool_audit_events_approval_id
+        ON tool_audit_events (approval_id, seq ASC)"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_tool_audit_events_principal_session
+        ON tool_audit_events (principal_id, session_id, seq DESC)"""
+    )
+    db.execute(
+        """CREATE TRIGGER IF NOT EXISTS trg_tool_audit_events_no_update
+        BEFORE UPDATE ON tool_audit_events
+        BEGIN
+            SELECT RAISE(ABORT, 'tool_audit_events is append-only');
+        END"""
+    )
+    db.execute(
+        """CREATE TRIGGER IF NOT EXISTS trg_tool_audit_events_no_delete
+        BEFORE DELETE ON tool_audit_events
+        BEGIN
+            SELECT RAISE(ABORT, 'tool_audit_events is append-only');
+        END"""
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         version=1,
@@ -422,6 +560,11 @@ MIGRATIONS: tuple[Migration, ...] = (
         version=7,
         name="add_workspace_proposals_table",
         apply=_apply_workspace_proposals_table,
+    ),
+    Migration(
+        version=8,
+        name="add_workspace_executions_and_extend_audit_types",
+        apply=_apply_workspace_executions_and_audit_v8,
     ),
 )
 

@@ -41,6 +41,10 @@ const EVENT_TYPE_OPTIONS = [
   'approval_consumed',
   'emergency_stop_activated',
   'emergency_stop_cleared',
+  'workspace_change_applied',
+  'workspace_change_recovered',
+  'workspace_change_interrupted',
+  'workspace_change_failed',
 ]
 
 export function AuditView({ apiToken, apiFetch }: AuditViewProps) {
@@ -86,7 +90,7 @@ export function AuditView({ apiToken, apiFetch }: AuditViewProps) {
             <div>
               <h3>Safety Audit Trail</h3>
               <p className="settingsMuted">
-                Append-only, hash-chained approval lifecycle log. <code>approval_consumed</code> means a single-use approval token was consumed — it does not indicate tool execution.
+                Append-only, hash-chained approval and workspace execution log. <code>approval_consumed</code> means a single-use approval token was consumed; <code>workspace_change_applied</code> and <code>workspace_change_recovered</code> confirm an approved file change reached disk.
               </p>
             </div>
             <button

@@ -82,7 +82,7 @@ def test_migration_v7_preserves_existing_workspaces(tmp_path: Path) -> None:
 
     initialize_database(db_path)
     with connect(db_path) as db:
-        assert get_schema_version(db) == 7
+        assert get_schema_version(db) == MIGRATIONS[-1].version
         assert db.execute("SELECT display_name FROM workspaces WHERE workspace_id='w1'").fetchone()[0] == "Proj"
         tables = {
             r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
