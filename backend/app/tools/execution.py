@@ -1,36 +1,38 @@
-"""Approval-bound, atomic, single-file workspace execution service (M7.4 / M7.4.1).
+"""Approval-bound, atomic, single-file workspace execution service (M7.4–M7.4.2).
 
 Applies exactly ONE previously proposed file change (``modify`` or ``create``)
 bound to a valid, unconsumed M6 approval for ``workspace.apply_proposal_change``.
 
-Hardened safety guarantees (M7.4.1):
+Hardened Windows handle-bound guarantees (M7.4.2):
 - Enforces registry object identity: ``approval_service.registry is registry``.
-- Generates and persists the execution-bound staging filename
-  (``.ghost-stage-<execution_id>.tmp``) inside the durable ``reserved`` journal
-  row *before* creating any file on disk.
-- Platform-specific handle-level protection (Windows primary target):
-  - Opens every directory component from workspace root to parent directory with
-    ``FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`` and NO
-    ``FILE_SHARE_DELETE``, verifying each is a non-reparse directory.
-  - For ``modify``, holds a read handle on the target file with NO
-    ``FILE_SHARE_WRITE``, verifies regular/non-reparse via
-    ``GetFileInformationByHandle``, hashes directly from that handle, and keeps
-    the write-blocking lease active across ``ReplaceFileW``.
-  - For ``create``, holds the staging read lease (no ``FILE_SHARE_WRITE``)
-    across ``MoveFileExW(..., 0)`` (atomic no-overwrite).
-  - Fails closed on unsupported non-Windows platforms.
-- Revalidates all DB-backed state (emergency stop, workspace enabled/path/key,
-  proposal status/binding/content hash, journal row) inside the final
-  ``BEGIN IMMEDIATE`` transaction immediately before the atomic filesystem op.
-- Explicit execution phasing (``pre_apply`` / ``applying`` / ``post_apply``):
-  once the atomic filesystem op may have taken effect, any subsequent DB/audit/
-  commit failure rolls back SQLite and leaves the durable ``staged`` journal
-  record intact for startup crash recovery (never falsely records ``failed``).
-- Independently verifies the resulting target SHA-256 before reporting
-  ``applied``.
-- Safe cleanup verifies exact execution-bound staging name, regular/non-reparse
-  type, and expected SHA-256 where available; unexpected files are preserved
-  and marked ``recovery_required``.
+- Persists execution-bound staging name (``.ghost-stage-<execution_id>.tmp``)
+  in the ``reserved`` journal row *before* creating any file on disk.
+- Persists the exact NTFS staging file identity
+  ``(staging_vol_serial, staging_file_index_high, staging_file_index_low)``
+  (SQLite migration v9) immediately after staging file creation.
+- Ancestor directory handles (``_Win32DirLeaseSet``) omit ``FILE_SHARE_DELETE``
+  from workspace root through parent dir, verifying non-reparse directories.
+- Exclusive file handles (``_Win32ExclusiveFileHandle``) open target (for
+  ``modify``) and staging with ``GENERIC_READ | DELETE``, ``dwShareMode = 0``
+  (blocking ALL concurrent reads, writes, deletes, and renames!), and
+  ``FILE_FLAG_OPEN_REPARSE_POINT``.
+- Handle-bound native operations via ``SetFileInformationByHandle``:
+  - ``create``: ``FileRenameInfo(ReplaceIfExists=0)`` directly on the
+    exclusive staging handle. Zero pathname race!
+  - ``modify``: moves exclusive target handle to execution-bound backup
+    (``ReplaceIfExists=0``), moves exclusive staging handle to target
+    (``ReplaceIfExists=0``) with automatic handle-bound rollback if target
+    collides, verifies SHA-256 directly on the open staging handle, and deletes
+    the backup via ``FileDispositionInfo`` on the exclusive target handle.
+- Handle-bound cleanup (``_safe_remove_verified_staging``): opens the staging
+  file exclusively (``dwShareMode = 0``, ``FILE_FLAG_OPEN_REPARSE_POINT``),
+  verifies exact execution-bound name, regular/non-reparse type, persisted NTFS
+  identity, and SHA-256, then deletes the exact verified handle via
+  ``FileDispositionInfo``. Never calls ``os.unlink(pathname)``.
+- Ambiguous records without persisted staging identity (e.g. legacy v8 rows or
+  crash before identity persistence) are preserved and marked
+  ``recovery_required`` instead of deleting unverified files.
+- Fails closed on non-Windows platforms.
 """
 
 from __future__ import annotations
@@ -96,6 +98,7 @@ from app.tools.workspace_change_tool import (
 
 EXECUTION_ID_BYTES = 16
 STAGING_PREFIX = ".ghost-stage-"
+BACKUP_PREFIX = ".ghost-backup-"
 STAGING_SUFFIX = ".tmp"
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _EXECUTION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
@@ -113,16 +116,18 @@ ExecutionState = Literal[
 # Win32 constants
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 _GENERIC_READ = 0x80000000
+_DELETE = 0x00010000
 _FILE_LIST_DIRECTORY = 0x0001
 _FILE_READ_ATTRIBUTES = 0x0080
 _FILE_SHARE_READ = 0x00000001
 _FILE_SHARE_WRITE = 0x00000002
-_FILE_SHARE_DELETE = 0x00000004
 _OPEN_EXISTING = 3
 _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 _FILE_ATTRIBUTE_DIRECTORY = 0x00000010
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+_FILE_RENAME_INFO_CLASS = 3
+_FILE_DISPOSITION_INFO_CLASS = 4
 
 
 class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
@@ -138,6 +143,10 @@ class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
         ("nFileIndexHigh", wintypes.DWORD),
         ("nFileIndexLow", wintypes.DWORD),
     ]
+
+
+class _FILE_DISPOSITION_INFO(ctypes.Structure):
+    _fields_ = [("DeleteFile", ctypes.c_ubyte)]
 
 
 FileIdentity = tuple[int, int, int]  # (volume_serial, file_index_high, file_index_low)
@@ -177,12 +186,29 @@ class ExecutionRecord(BaseModel):
     base_sha256: str | None = None
     proposed_sha256: str
     staging_name: str | None = None
+    staging_vol_serial: int | None = None
+    staging_file_index_high: int | None = None
+    staging_file_index_low: int | None = None
     state: ExecutionState
     reason_code: str | None = None
     created_at: str
     updated_at: str
     staged_at: str | None = None
     completed_at: str | None = None
+
+    @property
+    def staging_identity(self) -> FileIdentity | None:
+        if (
+            self.staging_vol_serial is not None
+            and self.staging_file_index_high is not None
+            and self.staging_file_index_low is not None
+        ):
+            return (
+                int(self.staging_vol_serial),
+                int(self.staging_file_index_high),
+                int(self.staging_file_index_low),
+            )
+        return None
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -226,11 +252,15 @@ def _make_staging_name(execution_id: str) -> str:
     return f"{STAGING_PREFIX}{execution_id}{STAGING_SUFFIX}"
 
 
+def _make_backup_name(execution_id: str) -> str:
+    """Return the deterministic backup filename bound strictly to ``execution_id``."""
+    if not _EXECUTION_ID_RE.match(execution_id):
+        raise ValueError("Invalid execution ID format for backup filename.")
+    return f"{BACKUP_PREFIX}{execution_id}{STAGING_SUFFIX}"
+
+
 def _is_valid_staging_name_for_execution(name: str | None, execution_id: str) -> bool:
-    """Return True iff ``name`` is the exact staging name bound to ``execution_id``."""
-    if not isinstance(name, str):
-        return False
-    if "/" in name or "\\" in name or ":" in name:
+    if not isinstance(name, str) or "/" in name or "\\" in name or ":" in name:
         return False
     try:
         expected = _make_staging_name(execution_id)
@@ -243,11 +273,11 @@ def _require_windows_platform() -> None:
     if os.name != "nt":
         raise ExecutionError(
             "unsupported_platform",
-            "Safe handle-locked workspace file application is currently implemented for Windows only.",
+            "Handle-bound workspace file application is implemented for Windows NTFS only.",
         )
 
 
-def _win32_kernel32():
+def _win32_kernel32() -> Any:
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateFileW.argtypes = [
         wintypes.LPCWSTR,
@@ -281,11 +311,36 @@ def _win32_kernel32():
         wintypes.DWORD,
     ]
     k32.SetFilePointerEx.restype = wintypes.BOOL
+    k32.SetFileInformationByHandle.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    k32.SetFileInformationByHandle.restype = wintypes.BOOL
     return k32
 
 
+def _make_file_rename_info(dest_path: Path, *, replace_if_exists: bool = False) -> Any:
+    enc = str(dest_path).encode("utf-16-le") + b"\x00\x00"
+
+    class _FILE_RENAME_INFO(ctypes.Structure):
+        _fields_ = [
+            ("ReplaceIfExists", wintypes.DWORD),
+            ("RootDirectory", wintypes.HANDLE),
+            ("FileNameLength", wintypes.DWORD),
+            ("FileName", ctypes.c_byte * len(enc)),
+        ]
+
+    buf = _FILE_RENAME_INFO()
+    buf.ReplaceIfExists = 1 if replace_if_exists else 0
+    buf.RootDirectory = None
+    buf.FileNameLength = len(enc) - 2
+    ctypes.memmove(buf.FileName, enc, len(enc))
+    return buf
+
+
 def _read_handle_bounded(k32: Any, handle: int, max_bytes: int) -> bytes:
-    """Read up to ``max_bytes`` from an open Win32 file handle, rejecting oversized files."""
     new_pos = ctypes.c_longlong(0)
     if not k32.SetFilePointerEx(handle, 0, ctypes.byref(new_pos), 0):
         raise OSError(ctypes.get_last_error(), "Failed to seek file handle.")
@@ -312,11 +367,7 @@ def _read_handle_bounded(k32: Any, handle: int, max_bytes: int) -> bytes:
 
 
 class _Win32DirLeaseSet:
-    """Holds non-reparse directory handles from workspace root to target parent dir.
-
-    Omits ``FILE_SHARE_DELETE`` on every handle so no directory component along
-    the path can be renamed or deleted while the operation executes.
-    """
+    """Holds non-reparse directory handles omitting ``FILE_SHARE_DELETE``."""
 
     def __init__(self, root_path: Path, canonical_rel: str) -> None:
         self._k32 = _win32_kernel32()
@@ -332,7 +383,6 @@ class _Win32DirLeaseSet:
         for part in parent_parts:
             current = current / part
             to_open.append(current)
-
         try:
             for dpath in to_open:
                 handle = self._k32.CreateFileW(
@@ -373,12 +423,12 @@ class _Win32DirLeaseSet:
         self._close_all()
 
 
-class _Win32FileReadLease:
-    """Holds a read handle with NO ``FILE_SHARE_WRITE`` and inspects via handle.
+class _Win32ExclusiveFileHandle:
+    """Exclusively locks a regular, non-reparse file (``dwShareMode = 0``).
 
-    Prevents any concurrent process from opening the file for writing while the
-    lease is held, verifies regular/non-reparse status from the handle itself,
-    and exposes the file's NTFS identity ``(volume_serial, index_high, index_low)``.
+    While held, NO other process can open the file for read, write, delete, or
+    rename. Supports handle-bound ``rename_to`` (``FileRenameInfo``),
+    ``mark_delete_on_close`` (``FileDispositionInfo``), and ``verify_sha256``.
     """
 
     def __init__(self, path: Path, max_bytes: int) -> None:
@@ -390,11 +440,11 @@ class _Win32FileReadLease:
         self.sha256: str = ""
         self.size_bytes: int = 0
 
-    def __enter__(self) -> "_Win32FileReadLease":
+    def __enter__(self) -> "_Win32ExclusiveFileHandle":
         handle = self._k32.CreateFileW(
             str(self._path),
-            _GENERIC_READ,
-            _FILE_SHARE_READ | _FILE_SHARE_DELETE,  # NO FILE_SHARE_WRITE
+            _GENERIC_READ | _DELETE,
+            0,  # EXCLUSIVE: blocks read, write, delete, and rename!
             None,
             _OPEN_EXISTING,
             _FILE_FLAG_OPEN_REPARSE_POINT,
@@ -404,7 +454,7 @@ class _Win32FileReadLease:
             err = ctypes.get_last_error()
             raise ExecutionConflictError(
                 "file_locked_or_unavailable",
-                f"Could not acquire write-blocking read lease (error {err}).",
+                f"Could not acquire exclusive handle lock (error {err}).",
             )
         self._handle = handle
         try:
@@ -415,7 +465,7 @@ class _Win32FileReadLease:
             if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
                 raise WorkspacePathError("File is a symbolic link or reparse point.")
             if attrs & _FILE_ATTRIBUTE_DIRECTORY:
-                raise WorkspacePathError("Target path is a directory, not a regular file.")
+                raise WorkspacePathError("Path is a directory, not a regular file.")
             self.identity = (
                 int(info.dwVolumeSerialNumber),
                 int(info.nFileIndexHigh),
@@ -428,6 +478,42 @@ class _Win32FileReadLease:
             self.close()
             raise
         return self
+
+    def rename_to(self, dest_path: Path, *, replace_if_exists: bool = False) -> None:
+        if self._handle is None:
+            raise ExecutionError("handle_closed", "File handle is closed.")
+        buf = _make_file_rename_info(dest_path, replace_if_exists=replace_if_exists)
+        ok = self._k32.SetFileInformationByHandle(
+            self._handle,
+            _FILE_RENAME_INFO_CLASS,
+            ctypes.byref(buf),
+            ctypes.sizeof(buf),
+        )
+        if not ok:
+            err = ctypes.get_last_error()
+            if err in (80, 183):
+                raise FileExistsError("Destination path already exists.")
+            raise OSError(err, f"Handle-bound rename failed (error {err}).")
+
+    def mark_delete_on_close(self) -> None:
+        if self._handle is None:
+            raise ExecutionError("handle_closed", "File handle is closed.")
+        dinfo = _FILE_DISPOSITION_INFO(1)
+        ok = self._k32.SetFileInformationByHandle(
+            self._handle,
+            _FILE_DISPOSITION_INFO_CLASS,
+            ctypes.byref(dinfo),
+            ctypes.sizeof(dinfo),
+        )
+        if not ok:
+            err = ctypes.get_last_error()
+            raise OSError(err, f"Handle-bound delete failed (error {err}).")
+
+    def reverify_sha256(self) -> str:
+        if self._handle is None:
+            raise ExecutionError("handle_closed", "File handle is closed.")
+        data = _read_handle_bounded(self._k32, self._handle, self._max_bytes)
+        return _sha256_bytes(data)
 
     def close(self) -> None:
         if self._handle is not None:
@@ -447,40 +533,37 @@ def _safe_remove_verified_staging(
     staging_name: str | None,
     execution_id: str,
     expected_sha256: str | None,
-    expected_identity: FileIdentity | None = None,
+    expected_identity: FileIdentity | None,
     *,
     allow_missing: bool = True,
 ) -> bool:
-    """Remove only a positively verified GHOST staging file bound to ``execution_id``.
+    """Handle-bound deletion of a positively verified GHOST staging file.
 
-    Returns ``True`` if the file is absent or was safely removed.
-    Returns ``False`` if an unexpected/mismatched file exists (preserving it!).
+    Requires BOTH the exact execution-bound filename AND a persisted NTFS
+    ``expected_identity``. Never deletes ambiguous files or calls ``os.unlink``.
     """
     if not _is_valid_staging_name_for_execution(staging_name, execution_id):
         return False
     assert staging_name is not None
     staging_path = parent_dir / staging_name
+    if not os.path.lexists(staging_path):
+        return allow_missing
+
+    # Without a persisted NTFS identity, cleanup is ambiguous -> preserve file!
+    if expected_identity is None:
+        return False
+    if os.name != "nt":
+        return False
+
     try:
-        if not os.path.lexists(staging_path):
-            return allow_missing
-        if _is_reparse_point(staging_path):
-            return False
-        st = os.lstat(staging_path)
-        if not stat.S_ISREG(st.st_mode):
-            return False
-        if expected_sha256 is not None:
-            data = _read_bounded_bytes(staging_path, MAX_NEW_FILE_BYTES)
-            if not secrets.compare_digest(_sha256_bytes(data), expected_sha256):
+        with _Win32ExclusiveFileHandle(staging_path, MAX_NEW_FILE_BYTES) as handle:
+            if handle.identity != expected_identity:
                 return False
-        if os.name == "nt" and expected_identity is not None:
-            with _Win32FileReadLease(staging_path, MAX_NEW_FILE_BYTES) as lease:
-                if lease.identity != expected_identity:
-                    return False
-                if expected_sha256 is not None and not secrets.compare_digest(
-                    lease.sha256, expected_sha256
-                ):
-                    return False
-        os.unlink(staging_path)
+            if expected_sha256 is not None and not secrets.compare_digest(
+                handle.sha256, expected_sha256
+            ):
+                return False
+            handle.mark_delete_on_close()
         return True
     except (OSError, WorkspaceError, ExecutionError, ProposalValidationError):
         return False
@@ -491,8 +574,9 @@ def _write_staging_file(
     execution_id: str,
     staging_name: str,
     data: bytes,
-) -> FileIdentity | None:
-    """Atomically create, write, flush, and fsync the exact execution-bound staging file."""
+) -> FileIdentity:
+    """Atomically create, write, flush, fsync, and return exact NTFS identity."""
+    _require_windows_platform()
     if not _is_valid_staging_name_for_execution(staging_name, execution_id):
         raise ExecutionVerificationError(
             "invalid_staging_name",
@@ -507,61 +591,22 @@ def _write_staging_file(
             fh.flush()
             os.fsync(fh.fileno())
     except BaseException:
-        # Partial write failed before staging completed; only remove if exact name & regular.
-        try:
-            if os.path.lexists(staging_path) and not _is_reparse_point(staging_path):
-                if stat.S_ISREG(os.lstat(staging_path).st_mode):
-                    os.unlink(staging_path)
-        except (OSError, WorkspacePathError):
-            pass
+        # Leave partial file for conservative recovery unless ownership is verified.
         raise
 
-    if os.name == "nt":
-        with _Win32FileReadLease(staging_path, MAX_NEW_FILE_BYTES) as lease:
-            return lease.identity
-    return None
-
-
-def atomic_replace_existing(staging_path: Path, target_path: Path) -> None:
-    """Atomically replace an existing regular file preserving security metadata on Windows."""
-    _require_windows_platform()
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    replace_file_w = kernel32.ReplaceFileW
-    replace_file_w.argtypes = [
-        ctypes.c_wchar_p,
-        ctypes.c_wchar_p,
-        ctypes.c_wchar_p,
-        ctypes.c_uint32,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-    ]
-    replace_file_w.restype = ctypes.c_int
-    ok = replace_file_w(str(target_path), str(staging_path), None, 0, None, None)
-    if not ok:
-        err = ctypes.get_last_error()
-        raise OSError(err, "Atomic file replacement failed.")
-
-
-def atomic_create_no_overwrite(staging_path: Path, target_path: Path) -> None:
-    """Atomically move ``staging_path`` to ``target_path`` only if target does not exist."""
-    _require_windows_platform()
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    move_file_ex_w = kernel32.MoveFileExW
-    move_file_ex_w.argtypes = [
-        ctypes.c_wchar_p,
-        ctypes.c_wchar_p,
-        ctypes.c_uint32,
-    ]
-    move_file_ex_w.restype = ctypes.c_int
-    ok = move_file_ex_w(str(staging_path), str(target_path), 0)
-    if not ok:
-        err = ctypes.get_last_error()
-        if err in (80, 183):  # ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS
-            raise FileExistsError("Target file already exists.")
-        raise OSError(err, "Atomic file creation failed.")
+    with _Win32ExclusiveFileHandle(staging_path, MAX_NEW_FILE_BYTES) as handle:
+        if handle.identity is None:
+            raise ExecutionError("staging_identity_unavailable", "Could not read staging file identity.")
+        if not secrets.compare_digest(handle.sha256, _sha256_bytes(data)):
+            raise ExecutionError("staging_hash_mismatch", "Staged file hash verification failed.")
+        return handle.identity
 
 
 def _row_to_execution(row: sqlite3.Row) -> ExecutionRecord:
+    keys = row.keys()
+    vol = int(row["staging_vol_serial"]) if "staging_vol_serial" in keys and row["staging_vol_serial"] is not None else None
+    idx_hi = int(row["staging_file_index_high"]) if "staging_file_index_high" in keys and row["staging_file_index_high"] is not None else None
+    idx_lo = int(row["staging_file_index_low"]) if "staging_file_index_low" in keys and row["staging_file_index_low"] is not None else None
     return ExecutionRecord(
         execution_id=str(row["execution_id"]),
         approval_id=str(row["approval_id"]),
@@ -576,6 +621,9 @@ def _row_to_execution(row: sqlite3.Row) -> ExecutionRecord:
         base_sha256=str(row["base_sha256"]) if row["base_sha256"] is not None else None,
         proposed_sha256=str(row["proposed_sha256"]),
         staging_name=str(row["staging_name"]) if row["staging_name"] is not None else None,
+        staging_vol_serial=vol,
+        staging_file_index_high=idx_hi,
+        staging_file_index_low=idx_lo,
         state=str(row["state"]),  # type: ignore[arg-type]
         reason_code=str(row["reason_code"]) if row["reason_code"] is not None else None,
         created_at=str(row["created_at"]),
@@ -658,7 +706,8 @@ class WorkspaceExecutionService:
                 db.execute(
                     """UPDATE workspace_change_executions
                        SET state = ?, reason_code = ?, staging_name = NULL,
-                           updated_at = ?, completed_at = ?
+                           staging_vol_serial = NULL, staging_file_index_high = NULL,
+                           staging_file_index_low = NULL, updated_at = ?, completed_at = ?
                        WHERE execution_id = ?""",
                     (state, reason_code, now_str, now_str, execution_id),
                 )
@@ -716,8 +765,8 @@ class WorkspaceExecutionService:
         base_sha256: str | None,
         computed_proposed_hash: str,
         staging_name: str,
+        expected_staging_identity: FileIdentity,
     ) -> None:
-        """Revalidate all DB-backed safety invariants inside the active BEGIN IMMEDIATE tx."""
         if is_emergency_stop_active_in_tx(db):
             raise EmergencyStopActiveError(
                 "Emergency stop activated before final write; change was not applied."
@@ -794,26 +843,25 @@ class WorkspaceExecutionService:
             (execution_id,),
         ).fetchone()
         if exec_row is None:
-            raise ExecutionVerificationError(
-                "journal_missing",
-                "Execution journal row is missing.",
-            )
-        if str(exec_row["state"]) != "staged":
+            raise ExecutionVerificationError("journal_missing", "Execution journal row is missing.")
+        rec = _row_to_execution(exec_row)
+        if rec.state != "staged":
             raise ExecutionConflictError(
                 "unexpected_journal_state",
-                f"Execution journal is not in 'staged' state (found '{exec_row['state']}').",
+                f"Execution journal is not in 'staged' state (found '{rec.state}').",
             )
         if (
-            str(exec_row["approval_id"]) != approval_id
-            or str(exec_row["action_digest"]) != expected_digest
-            or str(exec_row["workspace_id"]) != workspace_id
-            or str(exec_row["proposal_id"]) != proposal_id
-            or int(exec_row["change_index"]) != change_index
-            or str(exec_row["relative_path"]) != canonical_rel
-            or str(exec_row["operation"]) != operation
-            or exec_row["base_sha256"] != base_sha256
-            or str(exec_row["proposed_sha256"]) != computed_proposed_hash
-            or str(exec_row["staging_name"]) != staging_name
+            rec.approval_id != approval_id
+            or rec.action_digest != expected_digest
+            or rec.workspace_id != workspace_id
+            or rec.proposal_id != proposal_id
+            or rec.change_index != change_index
+            or rec.relative_path != canonical_rel
+            or rec.operation != operation
+            or rec.base_sha256 != base_sha256
+            or rec.proposed_sha256 != computed_proposed_hash
+            or rec.staging_name != staging_name
+            or rec.staging_identity != expected_staging_identity
         ):
             raise ExecutionVerificationError(
                 "journal_binding_mismatch",
@@ -829,7 +877,7 @@ class WorkspaceExecutionService:
         principal_id: str,
         session_id: str,
     ) -> ExecutionRecord:
-        """Verify, reserve, stage, and atomically apply one approved file change."""
+        """Verify, reserve, stage, and apply one approved file change via exclusive handles."""
         _require_windows_platform()
 
         now_dt = _utc_now()
@@ -853,7 +901,6 @@ class WorkspaceExecutionService:
         if approval.principal_id != principal_id or approval.session_id != session_id:
             raise ExecutionVerificationError("context_mismatch", "Approval principal or session does not match.")
 
-        # Revalidate raw arguments through frozen ToolRegistry.
         raw_args = approval.arguments_copy()
         validated = self._registry.validate_arguments(WORKSPACE_APPLY_TOOL_NAME, raw_args)
         expected_digest = compute_action_digest(
@@ -931,7 +978,7 @@ class WorkspaceExecutionService:
 
         self._verify_target_precondition(target_path, operation, base_sha256)
 
-        # 4. Generate exact execution-bound staging name BEFORE reserving, and persist it atomically.
+        # 4. Generate execution-bound staging name BEFORE reservation & persist atomically.
         execution_id = secrets.token_urlsafe(EXECUTION_ID_BYTES)
         staging_name = _make_staging_name(execution_id)
         db = self._open_tx()
@@ -999,7 +1046,7 @@ class WorkspaceExecutionService:
         finally:
             db.close()
 
-        # 5. Stage file using the already-persisted staging name with fsync + handle verification.
+        # 5. Create staging file with fsync, capture NTFS identity, and persist `staged`.
         parent_dir = target_path.parent
         staging_identity: FileIdentity | None = None
         try:
@@ -1011,18 +1058,6 @@ class WorkspaceExecutionService:
                 staging_identity = _write_staging_file(
                     parent_dir, execution_id, staging_name, proposed_bytes
                 )
-                with _Win32FileReadLease(parent_dir / staging_name, MAX_NEW_FILE_BYTES) as stage_lease:
-                    if not secrets.compare_digest(stage_lease.sha256, computed_proposed_hash):
-                        raise ExecutionError(
-                            "staging_hash_mismatch",
-                            "Staged file hash verification failed.",
-                        )
-                    if staging_identity is not None and stage_lease.identity != staging_identity:
-                        raise ExecutionError(
-                            "staging_identity_mismatch",
-                            "Staged file identity changed after creation.",
-                        )
-                    staging_identity = stage_lease.identity
 
             staged_at = _format_utc(_utc_now())
             db = self._open_tx()
@@ -1030,9 +1065,22 @@ class WorkspaceExecutionService:
                 db.execute("BEGIN IMMEDIATE")
                 db.execute(
                     """UPDATE workspace_change_executions
-                       SET state = 'staged', staged_at = ?, updated_at = ?
+                       SET state = 'staged',
+                           staging_vol_serial = ?,
+                           staging_file_index_high = ?,
+                           staging_file_index_low = ?,
+                           staged_at = ?,
+                           updated_at = ?
                        WHERE execution_id = ? AND state = 'reserved' AND staging_name = ?""",
-                    (staged_at, staged_at, execution_id, staging_name),
+                    (
+                        staging_identity[0],
+                        staging_identity[1],
+                        staging_identity[2],
+                        staged_at,
+                        staged_at,
+                        execution_id,
+                        staging_name,
+                    ),
                 )
                 db.execute("COMMIT")
             finally:
@@ -1061,10 +1109,10 @@ class WorkspaceExecutionService:
             )
             raise
 
-        # 6. Final safety check + locked atomic filesystem op inside BEGIN IMMEDIATE.
-        #    Track phase explicitly so post-filesystem DB/audit/commit failures
-        #    NEVER falsely record `failed` or discard recovery metadata.
+        # 6. Final DB revalidation + exclusive handle-bound rename/swap inside BEGIN IMMEDIATE.
+        assert staging_identity is not None
         staging_path = parent_dir / staging_name
+        backup_path = parent_dir / _make_backup_name(execution_id)
         final_time = _format_utc(_utc_now())
         phase: Literal["pre_apply", "applying", "post_apply"] = "pre_apply"
         db = self._open_tx()
@@ -1085,6 +1133,7 @@ class WorkspaceExecutionService:
                 base_sha256=base_sha256,
                 computed_proposed_hash=computed_proposed_hash,
                 staging_name=staging_name,
+                expected_staging_identity=staging_identity,
             )
 
             with _Win32DirLeaseSet(root_path, canonical_rel):
@@ -1092,59 +1141,77 @@ class WorkspaceExecutionService:
                     root_path, canonical_rel, allow_root=False, allow_missing_leaf=(operation == "create")
                 )
 
-                # Re-verify staging identity and exact SHA-256 via handle lease.
-                stage_lease = _Win32FileReadLease(staging_path, MAX_NEW_FILE_BYTES)
-                stage_lease.__enter__()
-                try:
-                    if staging_identity is not None and stage_lease.identity != staging_identity:
+                # Exclusively lock staging file (dwShareMode=0: NO read/write/delete/rename!).
+                with _Win32ExclusiveFileHandle(staging_path, MAX_NEW_FILE_BYTES) as stage_handle:
+                    if stage_handle.identity != staging_identity:
                         raise ExecutionVerificationError(
                             "staging_identity_mismatch",
                             "Staged file was replaced before final application.",
                         )
-                    if not secrets.compare_digest(stage_lease.sha256, computed_proposed_hash):
+                    if not secrets.compare_digest(stage_handle.sha256, computed_proposed_hash):
                         raise ExecutionVerificationError(
                             "staging_hash_mismatch",
                             "Staged file content changed before final application.",
                         )
 
                     if operation == "modify":
-                        # Keep target write-blocking lease open across ReplaceFileW!
-                        # Release staging read handle immediately prior to ReplaceFileW
-                        # (Win32 ReplaceFileW requires no conflicting handle on replacement file).
-                        with _Win32FileReadLease(final_target, MAX_SINGLE_FILE_BYTES) as target_lease:
+                        # Exclusively lock target file (dwShareMode=0: NO read/write/delete/rename!).
+                        with _Win32ExclusiveFileHandle(final_target, MAX_SINGLE_FILE_BYTES) as target_handle:
                             if not base_sha256 or not secrets.compare_digest(
-                                target_lease.sha256, base_sha256
+                                target_handle.sha256, base_sha256
                             ):
                                 raise ProposalStaleError("Target file changed since approval.")
-                            stage_lease.close()
+
                             phase = "applying"
-                            atomic_replace_existing(staging_path, final_target)
+                            # Move verified target handle out to execution-bound backup (no overwrite).
+                            target_handle.rename_to(backup_path, replace_if_exists=False)
+                            try:
+                                # Move verified staging handle to target (atomic no-overwrite).
+                                stage_handle.rename_to(final_target, replace_if_exists=False)
+                            except BaseException:
+                                # Roll back target handle if staging move did not succeed.
+                                target_handle.rename_to(final_target, replace_if_exists=False)
+                                phase = "pre_apply"
+                                raise
                             phase = "post_apply"
+
+                            # Verify final content directly from the still-exclusive staging handle.
+                            if not secrets.compare_digest(
+                                stage_handle.reverify_sha256(), computed_proposed_hash
+                            ):
+                                raise ExecutionError(
+                                    "post_apply_hash_mismatch",
+                                    "Resulting target hash did not match approved content.",
+                                )
+                            # Delete backup via its exclusive handle (never os.unlink).
+                            target_handle.mark_delete_on_close()
                     else:
                         if os.path.lexists(final_target):
                             raise ExecutionConflictError(
                                 "create_target_exists",
                                 "Create target already exists.",
                             )
-                        # Keep staging read lease open across MoveFileExW(..., 0).
                         phase = "applying"
-                        atomic_create_no_overwrite(staging_path, final_target)
+                        stage_handle.rename_to(final_target, replace_if_exists=False)
                         phase = "post_apply"
-                finally:
-                    stage_lease.close()
-
-                # Independently verify resulting target SHA-256 before reporting applied.
-                with _Win32FileReadLease(final_target, MAX_NEW_FILE_BYTES) as verify_lease:
-                    if not secrets.compare_digest(verify_lease.sha256, computed_proposed_hash):
-                        raise ExecutionError(
-                            "post_apply_hash_mismatch",
-                            "Resulting target hash did not match approved content.",
-                        )
+                        if not secrets.compare_digest(
+                            stage_handle.reverify_sha256(), computed_proposed_hash
+                        ):
+                            raise ExecutionError(
+                                "post_apply_hash_mismatch",
+                                "Resulting created target hash did not match approved content.",
+                            )
 
             db.execute(
                 """UPDATE workspace_change_executions
-                   SET state = 'applied', staging_name = NULL, reason_code = NULL,
-                       updated_at = ?, completed_at = ?
+                   SET state = 'applied',
+                       staging_name = NULL,
+                       staging_vol_serial = NULL,
+                       staging_file_index_high = NULL,
+                       staging_file_index_low = NULL,
+                       reason_code = NULL,
+                       updated_at = ?,
+                       completed_at = ?
                    WHERE execution_id = ? AND state = 'staged'""",
                 (final_time, final_time, execution_id),
             )
@@ -1175,11 +1242,8 @@ class WorkspaceExecutionService:
             if db.in_transaction:
                 db.execute("ROLLBACK")
             if phase in ("applying", "post_apply"):
-                # The filesystem operation may have succeeded!
-                # Preserve the durable `staged` journal record and staging_name
-                # untouched so startup crash recovery reconciles actual disk state.
+                # Preserve durable `staged` journal record and staging identity for recovery!
                 raise
-            # Guaranteed pre-apply failure: safely clean up verified staging and record state.
             cleaned = _safe_remove_verified_staging(
                 parent_dir,
                 staging_name,
@@ -1244,7 +1308,13 @@ class WorkspaceExecutionService:
             st = os.lstat(target_path)
             if not stat.S_ISREG(st.st_mode):
                 raise ProposalStaleError("Target is not a regular file.")
-            current_hash = _sha256_bytes(_read_bounded_bytes(target_path, MAX_SINGLE_FILE_BYTES))
+            try:
+                current_hash = _sha256_bytes(_read_bounded_bytes(target_path, MAX_SINGLE_FILE_BYTES))
+            except PermissionError as exc:
+                raise ExecutionConflictError(
+                    "file_locked_or_unavailable",
+                    "Target file is currently locked by another operation.",
+                ) from exc
             if not secrets.compare_digest(current_hash, base_sha256):
                 raise ProposalStaleError("Target file changed since approval.")
         else:
@@ -1370,7 +1440,11 @@ class WorkspaceExecutionService:
 
                 if secrets.compare_digest(current_hash, rec.proposed_sha256):
                     cleaned = _safe_remove_verified_staging(
-                        parent_dir, rec.staging_name, rec.execution_id, rec.proposed_sha256
+                        parent_dir,
+                        rec.staging_name,
+                        rec.execution_id,
+                        rec.proposed_sha256,
+                        rec.staging_identity,
                     )
                     recovered.append(
                         self._record_terminal_state(
@@ -1396,7 +1470,11 @@ class WorkspaceExecutionService:
                     current_hash, rec.base_sha256
                 ):
                     cleaned = _safe_remove_verified_staging(
-                        parent_dir, rec.staging_name, rec.execution_id, rec.proposed_sha256
+                        parent_dir,
+                        rec.staging_name,
+                        rec.execution_id,
+                        rec.proposed_sha256,
+                        rec.staging_identity,
                     )
                     recovered.append(
                         self._record_terminal_state(
@@ -1438,7 +1516,11 @@ class WorkspaceExecutionService:
             else:
                 if rec.operation == "create":
                     cleaned = _safe_remove_verified_staging(
-                        parent_dir, rec.staging_name, rec.execution_id, rec.proposed_sha256
+                        parent_dir,
+                        rec.staging_name,
+                        rec.execution_id,
+                        rec.proposed_sha256,
+                        rec.staging_identity,
                     )
                     recovered.append(
                         self._record_terminal_state(

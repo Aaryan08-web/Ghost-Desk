@@ -470,13 +470,20 @@ def test_crash_recovery_reconciles_applied_interrupted_and_conflict(tmp_path: Pa
     sname2 = f".ghost-stage-{eid2}.tmp"
     stage_file = env2["root"] / sname2
     stage_file.write_bytes(b"new\n")
+    from app.tools.execution import _Win32ExclusiveFileHandle
+
+    with _Win32ExclusiveFileHandle(stage_file, 1024) as sh:
+        s_id = sh.identity
+    assert s_id is not None
     with connect(env2["db_path"]) as db:
         db.execute(
             """INSERT INTO workspace_change_executions (
                 execution_id, approval_id, tool_name, tool_version, action_digest,
                 workspace_id, proposal_id, change_index, relative_path, operation,
-                base_sha256, proposed_sha256, staging_name, state, created_at, updated_at
-            ) VALUES (?, ?, 'workspace.apply_proposal_change', '1.0', ?, ?, ?, 0, 'app.py', 'modify', ?, ?, ?, 'staged', ?, ?)""",
+                base_sha256, proposed_sha256, staging_name,
+                staging_vol_serial, staging_file_index_high, staging_file_index_low,
+                state, created_at, updated_at
+            ) VALUES (?, ?, 'workspace.apply_proposal_change', '1.0', ?, ?, ?, 0, 'app.py', 'modify', ?, ?, ?, ?, ?, ?, 'staged', ?, ?)""",
             (
                 eid2,
                 env2["approval"].approval_id,
@@ -486,6 +493,9 @@ def test_crash_recovery_reconciles_applied_interrupted_and_conflict(tmp_path: Pa
                 base_hash,
                 proposed_hash,
                 sname2,
+                s_id[0],
+                s_id[1],
+                s_id[2],
                 now_str,
                 now_str,
             ),

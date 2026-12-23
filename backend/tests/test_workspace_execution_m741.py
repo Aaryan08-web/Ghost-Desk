@@ -378,13 +378,19 @@ def test_win32_read_lease_blocks_concurrent_writer(tmp_path: Path) -> None:
     target = tmp_path / "locked.txt"
     target.write_bytes(b"original\n")
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = ctypes.c_void_p
     GENERIC_WRITE = 0x40000000
+    DELETE = 0x00010000
     FILE_SHARE_ALL = 1 | 2 | 4
     OPEN_EXISTING = 3
+    INVALID = ctypes.c_void_p(-1).value
 
-    with exec_mod._Win32FileReadLease(target, 1024) as lease:
+    with exec_mod._Win32ExclusiveFileHandle(target, 1024) as lease:
         assert lease.sha256 == _sha256_bytes(b"original\n")
         assert lease.identity is not None
         wh = k32.CreateFileW(str(target), GENERIC_WRITE, FILE_SHARE_ALL, None, OPEN_EXISTING, 0, None)
-        assert wh in (-1, None, 0, ctypes.c_void_p(-1).value)
+        assert wh in (None, 0, INVALID)
+        assert ctypes.get_last_error() == 32  # ERROR_SHARING_VIOLATION
+        dh = k32.CreateFileW(str(target), DELETE, FILE_SHARE_ALL, None, OPEN_EXISTING, 0, None)
+        assert dh in (None, 0, INVALID)
         assert ctypes.get_last_error() == 32  # ERROR_SHARING_VIOLATION

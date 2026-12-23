@@ -66,8 +66,6 @@ from app.tools.execution import (
     ExecutionRecord,
     ExecutionVerificationError,
     WorkspaceExecutionService,
-    atomic_create_no_overwrite,
-    atomic_replace_existing,
 )
 from app.tools.policy import (
     PolicyContext,
@@ -204,8 +202,6 @@ __all__ = [
     "WorkspacePreviewError",
     "WorkspaceRecord",
     "WorkspaceService",
-    "atomic_create_no_overwrite",
-    "atomic_replace_existing",
     "append_audit_event_in_tx",
     "WORKSPACE_APPLY_TOOL_NAME",
     "WORKSPACE_APPLY_TOOL_VERSION",
